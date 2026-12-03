@@ -84,7 +84,9 @@ class GeneralDataBox extends TwackComponent {
 					'participants',
 					'',
 					$roleText,
-					$this->numberOfParticipants
+					$this->numberOfParticipants,
+					AppApi::getUrlRelativeToRoot($projectRolesPage->url),
+					$projectRolesPage->title
 				);
 
 				foreach ($projectRolesPage->children('template.name=project_role') as $projectRole) {

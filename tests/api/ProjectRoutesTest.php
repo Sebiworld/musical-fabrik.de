@@ -3,6 +3,8 @@
 declare(strict_types=1);
 namespace Tests\Api;
 
+use PHPUnit\Framework\Attributes\DataProvider;
+use ProcessWire\Page;
 use Tests\Support\ApiTestCase;
 use Tests\Support\Fixtures;
 
@@ -11,6 +13,17 @@ use Tests\Support\Fixtures;
  * project, requested without a session.
  */
 final class ProjectRoutesTest extends ApiTestCase {
+	/** @var array<string, Page>|null */
+	private static ?array $roleTree = null;
+
+	public static function tearDownAfterClass(): void {
+		if (self::$roleTree !== null) {
+			Fixtures::deleteRoleNestedTree();
+			self::$roleTree = null;
+		}
+		parent::tearDownAfterClass();
+	}
+
 	public function testProjectListContainsTheSeedProject(): void {
 		$project = Fixtures::page(Fixtures::PROJECT_PATH);
 
@@ -94,6 +107,29 @@ final class ProjectRoutesTest extends ApiTestCase {
 		self::assertArrayHasKey('casts', $json);
 	}
 
+	/**
+	 * @return array<string, array{string, string}>
+	 */
+	public static function rolePagePaths(): array {
+		return [
+			'role' => [Fixtures::ROLE_1_PATH, 'project_role'],
+			'roles container' => [dirname(Fixtures::ROLE_1_PATH) . '/', 'project_roles_container'],
+		];
+	}
+
+	#[DataProvider('rolePagePaths')]
+	public function testRolePageAnswersWithJson(string $path, string $template): void {
+		$page = Fixtures::page($path);
+
+		$response = $this->apiRequest('GET', 'tpage' . $path);
+
+		self::assertSame(200, $response['status'], $response['raw']);
+		self::assertIsArray($response['json'], $response['raw']);
+		self::assertSame($page->id, $response['json']['id']);
+		self::assertSame($template, $response['json']['template']['name']);
+		self::assertNotEmpty($response['json']['hash']);
+	}
+
 	public function testProjectRolesOfUnpublishedPageAreNotFoundLikeAnUnknownId(): void {
 		$unpublished = Fixtures::page(Fixtures::UNPUBLISHED_PATH);
 
@@ -134,6 +170,122 @@ final class ProjectRoutesTest extends ApiTestCase {
 		self::assertSame(200, $response['status'], $response['raw']);
 		self::assertSame([], $response['json']['ids']);
 		self::assertSame([], $response['json']['portraits']);
+	}
+
+	public function testDisplayOwnValue(): void {
+		$roles = $this->nestedRoles();
+
+		self::assertSame('group_image', $roles[self::$roleTree['role_b']->id]['display']);
+		self::assertSame('portraits', $roles[self::$roleTree['role_d']->id]['display']);
+		self::assertSame('by_cast', $roles[self::$roleTree['role_e']->id]['display']);
+	}
+
+	public function testDisplayInherited(): void {
+		$roles = $this->nestedRoles();
+
+		self::assertSame('group_image', $roles[self::$roleTree['role_b1']->id]['display']);
+		self::assertSame('group_image', $roles[self::$roleTree['role_b1a']->id]['display']);
+		self::assertSame('portraits', $roles[self::$roleTree['role_d1']->id]['display']);
+	}
+
+	public function testDisplayInheritedFromTheRolesContainer(): void {
+		$this->nestedRoles();
+
+		$response = $this->apiRequest('GET', 'project-roles/' . self::$roleTree['inherit_container']->id);
+
+		self::assertSame(200, $response['status'], $response['raw']);
+		$roles = $response['json']['roles'];
+		self::assertSame('portraits', $roles[self::$roleTree['inherit_container']->id]['display']);
+		self::assertSame('portraits', $roles[self::$roleTree['inherit_role']->id]['display']);
+		self::assertSame('portraits', $roles[self::$roleTree['inherit_role_child']->id]['display']);
+	}
+
+	public function testHiddenNotInherited(): void {
+		$roles = $this->nestedRoles();
+
+		self::assertSame('hidden', $roles[self::$roleTree['role_c1']->id]['display']);
+		self::assertArrayNotHasKey('display', $roles[self::$roleTree['role_c1a']->id]);
+		// A hidden ancestor is skipped, the next one with a value applies.
+		self::assertSame('by_cast', $roles[self::$roleTree['role_e1a']->id]['display']);
+	}
+
+	public function testDisplayMissingWhenUnset(): void {
+		$roles = $this->nestedRoles();
+
+		self::assertArrayNotHasKey('display', $roles[self::$roleTree['role_a']->id]);
+		self::assertArrayNotHasKey('display', $roles[self::$roleTree['role_a1']->id]);
+		self::assertArrayNotHasKey('display', $roles[self::$roleTree['role_c']->id]);
+		self::assertArrayNotHasKey('display', $roles[self::$roleTree['container']->id] ?? []);
+	}
+
+	public function testViewTypeRemoved(): void {
+		$roles = $this->nestedRoles();
+
+		self::assertNotEmpty($roles);
+		foreach ($roles as $id => $role) {
+			self::assertArrayNotHasKey('view_type', $role, 'role ' . $id);
+		}
+	}
+
+	public function testCastSortFollowsTheAdminOrderNotTheId(): void {
+		$this->nestedRoles();
+		$castA = self::$roleTree['cast_a'];
+		$castB = self::$roleTree['cast_b'];
+		self::assertLessThan($castB->id, $castA->id, 'cast A is the older page');
+
+		// Admin order: the younger cast B in front of the older cast A.
+		\ProcessWire\wire('pages')->sort($castB, 0);
+
+		$response = $this->apiRequest('GET', 'project-roles/' . self::$roleTree['container']->id);
+
+		self::assertSame(200, $response['status'], $response['raw']);
+		$casts = $response['json']['casts'];
+		self::assertSame(0, $casts[$castB->id]['sort']);
+		self::assertSame(1, $casts[$castA->id]['sort']);
+	}
+
+	public function testCastSortLeavesOutCastsTheUserMayNotSee(): void {
+		$this->nestedRoles();
+		$pages = \ProcessWire\wire('pages');
+		$castHidden = self::$roleTree['cast_hidden'];
+		self::assertTrue($castHidden->isUnpublished(), 'the cast between A and B is unpublished');
+
+		// Admin order: cast A, the unpublished cast, cast B.
+		$pages->sort(self::$roleTree['cast_a'], 0);
+		$pages->sort($castHidden, 1);
+		$pages->sort(self::$roleTree['cast_b'], 2);
+
+		$response = $this->apiRequest('GET', 'project-roles/' . self::$roleTree['container']->id);
+
+		self::assertSame(200, $response['status'], $response['raw']);
+		$casts = $response['json']['casts'];
+		self::assertArrayNotHasKey($castHidden->id, $casts);
+		self::assertSame(0, $casts[self::$roleTree['cast_a']->id]['sort']);
+		self::assertSame(1, $casts[self::$roleTree['cast_b']->id]['sort']);
+	}
+
+	/**
+	 * Roles of the nested fixture project as returned for its roles container.
+	 *
+	 * @return array<int|string, array<string, mixed>>
+	 */
+	private function nestedRoles(): array {
+		if (self::$roleTree === null) {
+			self::$roleTree = Fixtures::createRoleNestedTree();
+		}
+
+		$response = $this->apiRequest('GET', 'project-roles/' . self::$roleTree['container']->id);
+
+		self::assertSame(200, $response['status'], $response['raw']);
+		$expected = [];
+		foreach (self::$roleTree as $page) {
+			if (in_array($page->template->name, ['project_role', 'project_roles_container'], true) && $page->closest('template=project')->id === self::$roleTree['project']->id) {
+				$expected[] = $page->id;
+			}
+		}
+		self::assertSame($this->sorted($expected), $this->sortedKeys($response['json']['roles']), 'every role of the tree is part of the answer');
+
+		return $response['json']['roles'];
 	}
 
 	/**
