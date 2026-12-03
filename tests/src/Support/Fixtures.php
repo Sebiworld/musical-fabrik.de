@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Tests\Support;
 
 use ProcessWire\Comment;
+use ProcessWire\Field;
 use ProcessWire\HookEvent;
 use ProcessWire\Page;
 use ProcessWire\User;
@@ -173,6 +174,158 @@ final class Fixtures {
 			'template=location, name=' . self::PERFORMANCE_LOCATION_NAME . ', include=all',
 			// Saving a project creates a tag page with the project's name.
 			'template=tag, name=' . self::PERFORMANCE_PROJECT_NAME . ', include=all',
+		] as $selector) {
+			foreach ($pages->find($selector) as $page) {
+				$pages->delete($page, true);
+			}
+		}
+	}
+
+	public const ROLE_NESTED_PROJECT_NAME = 'test-fixture-role-nested-project';
+	public const ROLE_INHERIT_PROJECT_NAME = 'test-fixture-role-inherit-project';
+	public const ROLE_DISPLAY_FIELD = 'project_role_display';
+
+	/**
+	 * Makes sure the field project_role_display exists in the test database
+	 * (select with the options group_image, portraits, by_cast, hidden, on
+	 * project_role and project_roles_container, right after
+	 * project_role_view_options). Does nothing when it exists already and
+	 * refuses to touch any database other than mf_test.
+	 */
+	public static function ensureRoleDisplayField(): void {
+		$database = wire('database')->query('SELECT DATABASE()')->fetchColumn();
+		if ($database !== 'mf_test') {
+			throw new \RuntimeException('Refusing to create a field outside of mf_test.');
+		}
+
+		$fields = wire('fields');
+		$field = $fields->get(self::ROLE_DISPLAY_FIELD);
+		if (!$field) {
+			$field = new Field();
+			$field->type = wire('modules')->get('FieldtypeOptions');
+			$field->name = self::ROLE_DISPLAY_FIELD;
+			$field->label = 'Display in overviews';
+			$field->inputfieldClass = 'InputfieldSelect';
+			$field->required = 0;
+			$fields->save($field);
+		}
+
+		$optionValues = [];
+		foreach ($field->type->manager->getOptions($field) as $option) {
+			$optionValues[(int) $option->id] = $option->value;
+		}
+		if ($optionValues !== [1 => 'group_image', 2 => 'portraits', 3 => 'by_cast', 4 => 'hidden']) {
+			$field->type->manager->setOptionsString($field, "1=group_image|Gruppenbild statt Einzelporträts\n2=portraits|Einzelporträts ohne Besetzungen\n3=by_cast|Nur nach Besetzung gruppiert\n4=hidden|In der Übersicht ausblenden", false);
+			$fields->save($field);
+		}
+
+		foreach (['project_role', 'project_roles_container'] as $templateName) {
+			$fieldgroup = wire('templates')->get($templateName)->fieldgroup;
+			if ($fieldgroup->hasField($field)) {
+				continue;
+			}
+			$after = $fieldgroup->getField('project_role_view_options', true);
+			$fieldgroup->add($field);
+			$fieldgroup->save();
+			if (!$after) {
+				continue;
+			}
+
+			// Fieldgroup::insertAfter() does not keep the field, so the position is set in the table.
+			$database = wire('database');
+			$sort = $database->prepare('SELECT sort FROM fieldgroups_fields WHERE fieldgroups_id = :group AND fields_id = :field');
+			$sort->execute([':group' => $fieldgroup->id, ':field' => $after->id]);
+			$position = (int) $sort->fetchColumn() + 1;
+			$database->prepare('UPDATE fieldgroups_fields SET sort = sort + 1 WHERE fieldgroups_id = :group AND sort >= :position AND fields_id != :field')
+				->execute([':group' => $fieldgroup->id, ':position' => $position, ':field' => $field->id]);
+			$database->prepare('UPDATE fieldgroups_fields SET sort = :position WHERE fieldgroups_id = :group AND fields_id = :field')
+				->execute([':group' => $fieldgroup->id, ':position' => $position, ':field' => $field->id]);
+		}
+	}
+
+	/**
+	 * Creates a project with a nested role tree for the effective `display`
+	 * value of roles. Returns the created pages by key. Remove them again
+	 * with deleteRoleNestedTree().
+	 *
+	 * Casts: cast_a, cast_hidden (unpublished), cast_b, in this order.
+	 *
+	 * Roles (display value in brackets, "-" = none):
+	 * - role_a [-] (carries the legacy view option by_cast): entries for cast A
+	 *   and cast B > role_a1 [-]
+	 * - role_b [group_image] > role_b1 [-] (entry with a portrait) > role_b1a [-]
+	 * - role_c [-] > role_c1 [hidden] > role_c1a [-]
+	 * - role_d [portraits] > role_d1 [-] (entry for cast A)
+	 * - role_e [by_cast] > role_e1 [hidden] > role_e1a [-]
+	 *
+	 * A second project (keys inherit_*) has a roles container with its own
+	 * value: inherit_container [portraits] > inherit_role [-] >
+	 * inherit_role_child [-].
+	 *
+	 * @return array<string, Page>
+	 */
+	public static function createRoleNestedTree(): array {
+		self::deleteRoleNestedTree();
+		self::ensureRoleDisplayField();
+
+		$pages = wire('pages');
+		$p = [];
+
+		$p['project'] = self::newPage('project', $pages->get('template=projects_container'), self::ROLE_NESTED_PROJECT_NAME, 'Test Fixture Role Nested Project');
+		$casts = self::container('casts_container', $p['project'], 'besetzungen', 'Besetzungen');
+		$p['cast_a'] = self::newPage('cast', $casts, 'test-fixture-cast-a', 'Test Cast A');
+		$p['cast_hidden'] = self::newPage('cast', $casts, 'test-fixture-cast-hidden', 'Test Cast Hidden', [], true);
+		$p['cast_b'] = self::newPage('cast', $casts, 'test-fixture-cast-b', 'Test Cast B');
+		$portraits = self::container('portraits_container', $p['project'], 'portraits', 'Portraits');
+		$p['portrait_a'] = self::newPage('portrait', $portraits, 'test-fixture-portrait-a', 'Test Portrait A');
+		$p['portrait_b'] = self::newPage('portrait', $portraits, 'test-fixture-portrait-b', 'Test Portrait B');
+
+		$p['container'] = self::container('project_roles_container', $p['project'], 'rollen', 'Rollen');
+
+		$p['role_a'] = self::newPage('project_role', $p['container'], 'test-fixture-role-a', 'Test Role A', ['project_role_view_options' => $pages->get('template=role_view_option, name=by_cast')]);
+		$p['role_a1'] = self::newPage('project_role', $p['role_a'], 'test-fixture-role-a1', 'Test Role A1');
+		self::addParticipant($p['role_a'], 'cast', ['casts' => $p['cast_a'], 'portraits' => $p['portrait_a']]);
+		self::addParticipant($p['role_a'], 'cast', ['casts' => $p['cast_b'], 'portraits' => $p['portrait_b']]);
+
+		$p['role_b'] = self::newPage('project_role', $p['container'], 'test-fixture-role-b', 'Test Role B', [self::ROLE_DISPLAY_FIELD => 1]);
+		$p['role_b1'] = self::newPage('project_role', $p['role_b'], 'test-fixture-role-b1', 'Test Role B1');
+		self::addParticipant($p['role_b1'], 'portraits', ['portraits' => $p['portrait_a']]);
+		$p['role_b1a'] = self::newPage('project_role', $p['role_b1'], 'test-fixture-role-b1a', 'Test Role B1a');
+
+		$p['role_c'] = self::newPage('project_role', $p['container'], 'test-fixture-role-c', 'Test Role C');
+		$p['role_c1'] = self::newPage('project_role', $p['role_c'], 'test-fixture-role-c1', 'Test Role C1', [self::ROLE_DISPLAY_FIELD => 4]);
+		$p['role_c1a'] = self::newPage('project_role', $p['role_c1'], 'test-fixture-role-c1a', 'Test Role C1a');
+
+		$p['role_d'] = self::newPage('project_role', $p['container'], 'test-fixture-role-d', 'Test Role D', [self::ROLE_DISPLAY_FIELD => 2]);
+		$p['role_d1'] = self::newPage('project_role', $p['role_d'], 'test-fixture-role-d1', 'Test Role D1');
+		self::addParticipant($p['role_d1'], 'cast', ['casts' => $p['cast_a'], 'portraits' => $p['portrait_a']]);
+
+		$p['role_e'] = self::newPage('project_role', $p['container'], 'test-fixture-role-e', 'Test Role E', [self::ROLE_DISPLAY_FIELD => 3]);
+		$p['role_e1'] = self::newPage('project_role', $p['role_e'], 'test-fixture-role-e1', 'Test Role E1', [self::ROLE_DISPLAY_FIELD => 4]);
+		$p['role_e1a'] = self::newPage('project_role', $p['role_e1'], 'test-fixture-role-e1a', 'Test Role E1a');
+
+		$p['inherit_project'] = self::newPage('project', $pages->get('template=projects_container'), self::ROLE_INHERIT_PROJECT_NAME, 'Test Fixture Role Inherit Project');
+		$p['inherit_container'] = self::container('project_roles_container', $p['inherit_project'], 'rollen', 'Rollen');
+		$p['inherit_container']->of(false);
+		$p['inherit_container']->set(self::ROLE_DISPLAY_FIELD, 2);
+		$pages->save($p['inherit_container'], ['quiet' => true]);
+		$p['inherit_role'] = self::newPage('project_role', $p['inherit_container'], 'test-fixture-role-inherit', 'Test Role Inherit');
+		$p['inherit_role_child'] = self::newPage('project_role', $p['inherit_role'], 'test-fixture-role-inherit-child', 'Test Role Inherit Child');
+
+		return $p;
+	}
+
+	/**
+	 * Removes the pages of createRoleNestedTree(), also leftovers of an
+	 * aborted earlier run.
+	 */
+	public static function deleteRoleNestedTree(): void {
+		$pages = wire('pages');
+		$names = self::ROLE_NESTED_PROJECT_NAME . '|' . self::ROLE_INHERIT_PROJECT_NAME;
+		foreach ([
+			'template=project, name=' . $names . ', include=all',
+			// Saving a project creates a tag page with the project's name.
+			'template=tag, name=' . $names . ', include=all',
 		] as $selector) {
 			foreach ($pages->find($selector) as $page) {
 				$pages->delete($page, true);

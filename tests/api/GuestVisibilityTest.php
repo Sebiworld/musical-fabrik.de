@@ -273,6 +273,43 @@ final class GuestVisibilityTest extends ApiTestCase {
 		self::assertSame(1, $general['participants_total']['rawValue'] ?? null);
 	}
 
+	public function testParticipantCountLinksToTheRolesPageForAGuest(): void {
+		$p = self::$pages;
+
+		$response = $this->apiRequest('GET', 'projects/' . $p['project']->id);
+
+		self::assertSame(200, $response['status'], $response['raw']);
+		$general = array_column($response['json']['general'], null, 'id');
+		self::assertSame(\ProcessWire\AppApi::getUrlRelativeToRoot($p['roles_container']->url), $general['participants_total']['link'] ?? null);
+		self::assertSame($p['roles_container']->title, $general['participants_total']['linktitle'] ?? null);
+	}
+
+	public function testParticipantCountHasNoLinkIfAGuestMayNotSeeTheRolesPage(): void {
+		$p = self::$pages;
+		$pages = wire('pages');
+		$service = wire('modules')->get('Twack')->getService('ProjectRolesService');
+		$container = $p['roles_container'];
+
+		$container->of(false);
+		$container->addStatus(Page::statusUnpublished);
+		$pages->save($container, ['quiet' => true]);
+		try {
+			$response = $this->apiRequest('GET', 'projects/' . $p['project']->id);
+
+			self::assertSame(200, $response['status'], $response['raw']);
+			$general = array_column($response['json']['general'], null, 'id');
+			self::assertArrayNotHasKey('participants_total', $general);
+			self::assertStringNotContainsString('/rollen', json_encode($response['json']['general']));
+		} finally {
+			$container->removeStatus(Page::statusUnpublished);
+			$pages->save($container, ['quiet' => true]);
+			$service->clearVisibilityCache();
+		}
+
+		$restored = array_column($this->apiRequest('GET', 'projects/' . $p['project']->id)['json']['general'], null, 'id');
+		self::assertArrayHasKey('link', $restored['participants_total'], 'Control: the link is back with the roles page.');
+	}
+
 	public function testPagesGridLeavesOutPasswordLockedPages(): void {
 		$p = self::$pages;
 

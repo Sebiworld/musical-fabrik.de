@@ -5,6 +5,9 @@ namespace ProcessWire;
  * Provides methods for reading contributions
  */
 class ProjectRolesService extends TwackComponent {
+	/** @var array<string, array<int, int>> position by page id among the visible siblings, per user and parent */
+	private array $siblingIds = [];
+
 	protected $projectPage;
 	protected $portraitsContainer;
 
@@ -42,6 +45,7 @@ class ProjectRolesService extends TwackComponent {
 	 */
 	public function clearVisibilityCache($event = null) {
 		$this->visibilityCache = [];
+		$this->siblingIds = [];
 	}
 
 	/**
@@ -172,9 +176,28 @@ class ProjectRolesService extends TwackComponent {
 			$castOutput['description'] = $page['text'];
 		}
 
+		$castOutput['sort'] = $this->getAdminPosition($page);
+
 		$castOutput['hash'] = md5(json_encode($castOutput));
 
 		return $castOutput;
+	}
+
+	/**
+	 * Position of a page among the siblings the current user may see
+	 * (isVisibleReference()), in the order the admin shows them (the parent's
+	 * sortfield), starting at 0. Siblings the user may not see are left out,
+	 * so the position does not reveal them.
+	 */
+	private function getAdminPosition(Page $page): int {
+		$key = $this->wire('user')->id . ':' . $page->parent->id;
+		if (!isset($this->siblingIds[$key])) {
+			$siblings = $this->wire('pages')->find('parent=' . $page->parent->id . ', include=all');
+			$visibleIds = array_map(fn (Page $sibling) => (int) $sibling->id, $this->filterVisibleReferences($siblings));
+			$this->siblingIds[$key] = array_flip($visibleIds);
+		}
+
+		return $this->siblingIds[$key][$page->id] ?? 0;
 	}
 
 	public function getProjectSeasonAjax($page) {
@@ -290,6 +313,37 @@ class ProjectRolesService extends TwackComponent {
 		return $portraitOutput;
 	}
 
+	/**
+	 * Display mode of a role in overviews: its own value of the field
+	 * project_role_display, otherwise the one of the closest ancestor role or
+	 * roles container that has one. "hidden" applies to the role itself only
+	 * and is skipped on the way up. Null means automatic.
+	 */
+	private function getEffectiveDisplay(Page $projectRole): ?string {
+		$allowed = ['group_image', 'portraits', 'by_cast', 'hidden'];
+		$templates = ['project_role', 'project_roles_container'];
+
+		for ($page = $projectRole; $page->id && in_array($page->template->name, $templates, true); $page = $page->parent) {
+			if (!$page->template->hasField('project_role_display')) {
+				continue;
+			}
+
+			$option = $page->get('project_role_display');
+			$value = ($option && $option->id) ? (string) $option->value : '';
+			if (!in_array($value, $allowed, true)) {
+				continue;
+			}
+
+			if ($value === 'hidden' && $page->id !== $projectRole->id) {
+				continue;
+			}
+
+			return $value;
+		}
+
+		return null;
+	}
+
 	public function getProjectRoleAjax($projectRole) {
 		if (!($projectRole instanceof Page) || !$projectRole->id) {
 			return null; // Skip if projectRole not found
@@ -338,13 +392,9 @@ class ProjectRolesService extends TwackComponent {
 			$roleOutput['amount'] = $projectRole['amount'];
 		}
 
-		if (!empty($projectRole['project_role_view_options']->name)) {
-			$roleOutput['view_type'] = $projectRole['project_role_view_options']->name;
-		} else {
-			$closestRoleWithViewType = $projectRole->closest('template.name=project_roles_container|project_role, project_role_view_options.name!=""');
-			if ($closestRoleWithViewType instanceof Page && $closestRoleWithViewType->id && $closestRoleWithViewType->template->hasField('project_role_view_options') && $closestRoleWithViewType->project_role_view_options->name) {
-				$roleOutput['view_type'] = $closestRoleWithViewType->project_role_view_options->name;
-			}
+		$display = $this->getEffectiveDisplay($projectRole);
+		if ($display !== null) {
+			$roleOutput['display'] = $display;
 		}
 
 		if ($projectRole->template->hasField('participants')) {
@@ -683,165 +733,6 @@ class ProjectRolesService extends TwackComponent {
 		$output['hash'] = md5(json_encode($output));
 
 		return $output;
-	}
-
-	/**
-	 * Returns the role and child roles with portraits
-	 * @return StdClass
-	 */
-	public function getProjectRole($projectRolePage = false, $viewType = false, $depth = 2) {
-		$firstCall = false;
-		if ($projectRolePage === false && $viewType === false) {
-			// Oberste Rolle. Wenn kein Anzeigemodus gesetzt ist, soll der des Elternelements genommen werden.
-			$parentPage = $this->page->closest('template.name=rollen_container|rolle, project_role_view_options!=""');
-			$firstCall     = true;
-
-			if ($parentPage instanceof Page && $parentPage->id && $parentPage->template->hasField('project_role_view_options') && $parentPage->project_role_view_options->name) {
-				$viewType = $parentPage->project_role_view_options->name;
-			}
-		}
-
-		if ($viewType === false) {
-			$viewType = 'as_block';
-		}
-
-		// If no role is specified, the current page is used as the base role:
-		if (!$projectRolePage || !($projectRolePage instanceof Page) || !$projectRolePage->id) {
-			$projectRolePage = $this->page;
-		}
-
-		$seasonsContainer = $this->projectPage->get('template.name=seasons_container');
-
-		// Determine display mode for this role. If not explicitly set, the value of the parent element is used.
-		if ($projectRolePage->template->hasField('project_role_view_options') && $projectRolePage->project_role_view_options->name) {
-			$viewType = $projectRolePage->project_role_view_options->name;
-		}
-
-		$rolesOutput             = [];
-		$rolesOutput['page']     = $projectRolePage;
-		$rolesOutput['viewType'] = $viewType;
-		if ($firstCall) {
-			$rolesOutput['rootDepth'] = true;
-		}
-
-		// Display group picture only: Only this role without portraits is required.
-		if ($viewType == 'only_groupimage') {
-			return $rolesOutput;
-		}
-
-		if ($depth < 1) {
-			return $rolesOutput;
-		}
-
-		$depth = $depth - 1;
-		// If display only underroll teaser: Only the direct child roles anteasern, without portraits:
-		if ($viewType == 'subroles_teaser') {
-			$depth = 0;
-		}
-		// else if($viewType == 'as-block-with-roles' && $depth > 1) $depth = 1;
-
-		// Determine child roles and get the settings and portraits for them:
-		$projectRoles = [];
-		foreach ($projectRolePage->children('template.name=project_role') as $childRole) {
-			$projectRoles[] = $this->getProjectRole($childRole, $viewType, $depth);
-		}
-		$rolesOutput['projectRoles'] = $projectRoles;
-
-		if ($viewType == 'as_block' || $viewType == 'as_block_with_roles') {
-			// All portraits of the role are required for the block display.
-
-			$rolesOutput['portraits'] = new PageArray();
-			$rolesOutput['seasons']   = [];
-			foreach ($projectRolePage->participants as $participant) {
-				if ($participant->type !== 'season' && $participant->type !== 'cast_season') {
-					$rolesOutput['portraits']->add($participant->portraits);
-					continue;
-				}
-
-				// This entry applies to a specific scale
-				foreach ($participant->seasons as $season) {
-					if (!isset($rolesOutput['seasons'][$season->id]) || !is_array($rolesOutput['seasons'][$season->id])) {
-						$rolesOutput['seasons'][$season->id] = [
-							'id'        => $season->id,
-							'name'      => $season->name,
-							'title'     => $season->title,
-							'portraits' => new PageArray()
-						];
-					}
-
-					$rolesOutput['seasons'][$season->id]['portraits']->add($participant->portraits);
-				}
-			}
-
-			// All portraits without belonging to a squadron must be sorted into the squadrons:
-			if (!empty($rolesOutput['seasons']) && !empty($rolesOutput['portraits'])) {
-				foreach ($rolesOutput['seasons'] as $season) {
-					$season['portraits']->add($rolesOutput['portraits']);
-				}
-
-				// Add the squadrons that may not yet exist:
-				foreach ($seasonsContainer->children('id!=' . implode('|', array_keys($rolesOutput['seasons']))) as $season) {
-					if (!isset($rolesOutput['seasons'][$season->id]) || !is_array($rolesOutput['seasons'][$season->id])) {
-						$rolesOutput['seasons'][$season->id] = [
-							'id'        => $season->id,
-							'name'      => $season->name,
-							'title'     => $season->title,
-							'portraits' => new PageArray()
-						];
-					}
-
-					$rolesOutput['seasons'][$season->id]['portraits'] = $rolesOutput['portraits'];
-				}
-			}
-		} elseif ($viewType == 'by_cast' || $viewType == 'as_cast_block') {
-			// For the display according to staffing, the portraits and the respective staffing page are required for each staffing:
-			$portraits = new PageArray();
-			foreach ($this->portraitsContainer as $container) {
-				$portraits->add(wire('pages')->find('template.name=portrait, sort=nachname, project_roles.project_role.id=' . $projectRolePage->id));
-			}
-
-			$rolesOutput['casts'] = [];
-
-			// Collection of all seasons found in the cast:
-			$rolesOutput['seasons'] = new PageArray();
-
-			$arePortraitsAvailable = false;
-			foreach ($this->getCasts() as $cast) {
-				$castArray              = [];
-				$castArray['page']      = $cast;
-				$castArray['portraits'] = new PageArray();
-
-				if ($cast->seasons instanceof PageArray && $cast->seasons->count > 0) {
-					$rolesOutput['seasons']->add($cast->seasons);
-				}
-
-				foreach ($portraits as $portrait) {
-					$projectRoleInput = $portrait->project_roles->get('project_role=' . $projectRolePage->id);
-					if (!($projectRoleInput instanceof Rolle)) {
-						continue;
-					}
-					if (!$projectRoleInput->casts->get('id=' . $cast->id)) {
-						continue;
-					}
-					$castArray['portraits']->add($portrait);
-					$arePortraitsAvailable = true;
-				}
-
-				$rolesOutput['casts'][] = $castArray;
-			}
-
-			if ($rolesOutput['seasons']->count > 0) {
-				// Apply sorting as in the page tree:
-				$seasonsTmp             = $rolesOutput['seasons'];
-				$rolesOutput['seasons'] = $seasonsContainer->children('id=' . implode('|', array_keys($rolesOutput['seasons'])));
-			}
-
-			if (!$arePortraitsAvailable && !$firstCall) {
-				unset($rolesOutput['casts']);
-			}
-		}
-
-		return $rolesOutput;
 	}
 
 	/**
