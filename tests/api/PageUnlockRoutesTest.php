@@ -26,7 +26,7 @@ final class PageUnlockRoutesTest extends ApiTestCase {
 
 	/** Fields of the locked answer, for a project page with a date. */
 	private const LOCKED_KEYS = [
-		'id', 'name', 'title', 'created', 'modified', 'url', 'httpUrl', 'template', 'locked',
+		'id', 'name', 'title', 'created', 'modified', 'url', 'httpUrl', 'template', 'locked', 'is_public',
 		'isProjectPage', 'project', 'project_id', 'color', 'datetime_from', 'breadcrumbs', 'language', 'seo', 'hash',
 	];
 

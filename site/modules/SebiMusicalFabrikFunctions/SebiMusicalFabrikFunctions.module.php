@@ -5,7 +5,7 @@ class SebiMusicalFabrikFunctions extends WireData implements Module {
 	public static function getModuleInfo() {
 		return [
 			'title'    => 'MusicalFabrik-Functions',
-			'version'  => '0.4.2',
+			'version'  => '0.4.3',
 			'summary'  => 'Hooks and basic functions for the MusicalFabrik page',
 			'singular' => true,
 			'autoload' => true,
@@ -45,9 +45,11 @@ class SebiMusicalFabrikFunctions extends WireData implements Module {
 	}
 
 	public function cleanup(HookEvent $event) {
-		$containerpages = wire('pages')->find('template.name=forms_container, cleanup=1');
+		// LazyCron runs in the request of whoever comes by: find without the
+		// access checks of that user, so every run removes the same pages.
+		$containerpages = wire('pages')->find('template.name=forms_container, cleanup=1, check_access=0');
 		foreach ($containerpages as $containerpage) {
-			$pagesToDelete = $containerpage->find('created<=' . strtotime('-2 weeks'));
+			$pagesToDelete = $containerpage->find('created<=' . strtotime('-2 weeks') . ', check_access=0');
 			foreach ($pagesToDelete as $deletablePage) {
 				$deletablePage->delete();
 			}

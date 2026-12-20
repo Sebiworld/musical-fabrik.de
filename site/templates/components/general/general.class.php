@@ -90,6 +90,7 @@ class General extends TwackComponent {
 
 		$output = $this->getAjaxOf($this->page);
 		$output['locked'] = false;
+		$output['is_public'] = $this->isPublic();
 		if (!empty($this->unlockKey)) {
 			$output['unlock_key'] = $this->unlockKey['unlock_key'];
 			$output['expires']    = $this->unlockKey['expires'];
@@ -151,6 +152,16 @@ class General extends TwackComponent {
 	}
 
 	/**
+	 * Whether a guest may see the page (PublicVisibilityService): false for
+	 * pages in preparation, below an unpublished parent or locked by a
+	 * password, the same for every user.
+	 * @return bool
+	 */
+	protected function isPublic() {
+		return $this->getService('PublicVisibilityService')->isPublicPage($this->page);
+	}
+
+	/**
 	 * Header data of a locked page the current user has no access to. Lists
 	 * every field on purpose, so that no content of child components gets in.
 	 */
@@ -162,6 +173,7 @@ class General extends TwackComponent {
 		}
 
 		$output['locked'] = true;
+		$output['is_public'] = $this->isPublic();
 
 		if ($this->projectComponent instanceof TwackComponent) {
 			$projectAjax = $this->projectComponent->getAjax($ajaxArgs);

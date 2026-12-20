@@ -150,7 +150,7 @@ final class FileRoutesTest extends ApiTestCase {
 		self::assertSame([self::MAX_DIMENSION, (int) round($height * self::MAX_DIMENSION / $width)], self::imageSize($response['raw']));
 	}
 
-	public function testNonPublicImageIsOnlyCachedPrivatelyForAuthorizedUsers(): void {
+	public function testNonPublicImageIsNeverStoredForAuthorizedUsers(): void {
 		$unpublished = self::$pages['unpublished'];
 		$path = 'file/' . $unpublished->id . '?file=' . Fixtures::SMALL_IMAGE;
 		$authorization = AccessTokens::authorizationHeader(AccessTokens::superuserId());
@@ -160,13 +160,13 @@ final class FileRoutesTest extends ApiTestCase {
 
 			self::assertSame(200, $response['status'], $label . ': ' . substr($response['raw'], 0, 300));
 			self::assertSame([600, 400], self::imageSize($response['raw']), $label);
-			self::assertSame('private, no-cache', $response['headers']['cache-control'] ?? null, $label);
+			self::assertSame('private, no-store', $response['headers']['cache-control'] ?? null, $label);
 			self::assertArrayNotHasKey('expires', $response['headers'], $label);
 			self::assertArrayNotHasKey('pragma', $response['headers'], $label);
 
 			$revalidated = $this->apiRequest('GET', $path . $query, [$authorization, 'If-None-Match: ' . ($response['headers']['etag'] ?? '')]);
 			self::assertSame(304, $revalidated['status'], $label);
-			self::assertSame('private, no-cache', $revalidated['headers']['cache-control'] ?? null, $label);
+			self::assertSame('private, no-store', $revalidated['headers']['cache-control'] ?? null, $label);
 		}
 	}
 
@@ -186,7 +186,7 @@ final class FileRoutesTest extends ApiTestCase {
 		self::assertSame('private, max-age=31536000, immutable', $revalidated['headers']['cache-control'] ?? null);
 	}
 
-	public function testImageOfAPageWithFutureReleaseTimeIsNeverCachedPublicly(): void {
+	public function testImageOfAPageWithFutureReleaseTimeIsNeverStored(): void {
 		$page = self::$pages['not_released'];
 		self::assertFalse($page->isUnpublished(), 'The test page is expected to be published.');
 		$path = 'file/' . $page->id . '?file=' . Fixtures::SMALL_IMAGE . '&v=abc123';
@@ -196,8 +196,28 @@ final class FileRoutesTest extends ApiTestCase {
 
 		$authorized = $this->apiRequest('GET', $path, [AccessTokens::authorizationHeader(AccessTokens::superuserId())]);
 		self::assertSame(200, $authorized['status'], substr($authorized['raw'], 0, 300));
-		self::assertStringNotContainsString('public', $authorized['headers']['cache-control'] ?? '');
-		self::assertStringStartsWith('private', $authorized['headers']['cache-control'] ?? '');
+		self::assertSame('private, no-store', $authorized['headers']['cache-control'] ?? null);
+	}
+
+	/**
+	 * An unpublished parent that is not a project does not hide its published
+	 * children (as in ProcessWire), but such a page is not public, so its
+	 * files are never stored.
+	 */
+	public function testImageBelowAnUnpublishedPageIsNeverStored(): void {
+		$page = self::$pages['below_unpublished'];
+		self::assertFalse($page->isUnpublished(), 'The test page is expected to be published.');
+		self::assertTrue($page->parent()->isUnpublished(), 'The parent of the test page is expected to be unpublished.');
+		self::assertNotSame('project', $page->parent()->template->name);
+		$path = 'file/' . $page->id . '?file=' . Fixtures::SMALL_IMAGE . '&v=abc123';
+
+		foreach (['guest' => [], 'superuser' => [AccessTokens::authorizationHeader(AccessTokens::superuserId())]] as $who => $headers) {
+			$response = $this->apiRequest('GET', $path, $headers);
+
+			self::assertSame(200, $response['status'], $who . ': ' . substr($response['raw'], 0, 300));
+			self::assertSame([600, 400], self::imageSize($response['raw']), $who);
+			self::assertSame('private, no-store', $response['headers']['cache-control'] ?? null, $who);
+		}
 	}
 
 	/**
