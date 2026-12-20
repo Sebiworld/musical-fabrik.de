@@ -36,7 +36,7 @@ final class PerformanceRoutesTest extends ApiTestCase {
 		self::assertSame(200, $response['status'], $response['raw']);
 		$json = $response['json'];
 		self::assertSame(
-			['id', 'title', 'timestamp', 'timestamp_until', 'admission_minutes', 'hall_admission_minutes', 'ticket_url', 'description', 'visitor_info', 'event', 'project', 'seasons', 'casts', 'categories', 'location', 'roles', 'seo', 'hash'],
+			['id', 'title', 'timestamp', 'timestamp_until', 'admission_minutes', 'hall_admission_minutes', 'ticket_url', 'description', 'visitor_info', 'event', 'project', 'seasons', 'casts', 'categories', 'location', 'roles', 'seo', 'is_public', 'hash'],
 			array_keys($json)
 		);
 		self::assertSame($p['period_cast_a']->id, $json['id']);

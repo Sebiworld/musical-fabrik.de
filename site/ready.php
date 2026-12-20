@@ -1,6 +1,32 @@
 <?php
 namespace ProcessWire;
 
+// Projects that are not released yet (unpublished, or release time not
+// reached) are secret together with everything below them: only superusers
+// and roles with "page-view-not-released" may see them (SecretPages).
+require_once $wire->config->paths->templates . 'utils/secret_pages.class.php';
+$secretPages = $wire->wire(new SecretPages());
+$wire->wire('secretPages', $secretPages);
+
+// viewable() of ProcessWire only checks the status of the page itself, so the
+// published pages of an unpublished project would be visible to everyone
+// (PageAccessReleasetime already checks the release time of all parents).
+// Other unpublished parents (e.g. a parent role) do not hide their children,
+// as in ProcessWire. Pages of the admin tree (admin pages, users, roles,
+// repeater items) keep their own rules: repeater items follow the page that
+// holds them.
+$wire->addHookAfter('Page::viewable', function (HookEvent $event) use ($secretPages) {
+	if (!$event->return) {
+		return;
+	}
+
+	// viewable($user) asks for another user than the current one.
+	$user = $event->arguments(0) instanceof User ? $event->arguments(0) : null;
+	if ($secretPages->hidesFrom($event->object, $user, false)) {
+		$event->return = false;
+	}
+});
+
 $wire->addHookAfter('InputfieldPage::getSelectablePages', function ($event) {
 	if ($event->object->hasField == 'portraits' || $event->object->hasField == 'portrait') {
 		$currentPage = $event->arguments('page');
@@ -41,6 +67,338 @@ $wire->addHookAfter('InputfieldPage::getSelectablePages', function ($event) {
 	}
 });
 
+
+// Secret pages in the admin: users who may not see them (SecretPages) find
+// them nowhere and cannot change them.
+
+// Page reference fields offer only pages the user may see. A page that is
+// stored already stays in the list (labelled by the placeholder below), or
+// ProcessWire would drop it from the field on the next save. Priority 200:
+// after the hooks above, which look for pages without release time checks.
+$wire->addHookAfter('InputfieldPage::getSelectablePages', function (HookEvent $event) use ($secretPages) {
+	$selectable = $event->return;
+	if (!($selectable instanceof PageArray) || $secretPages->maySee()) {
+		return;
+	}
+
+	foreach ($selectable as $page) {
+		if ($secretPages->hidesFrom($page)) {
+			$selectable->remove($page);
+		}
+	}
+
+	$stored = $event->object->attr('value');
+	if ($stored instanceof Page) {
+		$stored = $stored->id ? [$stored] : [];
+	}
+	foreach (is_iterable($stored) ? $stored : [] as $page) {
+		if ($page instanceof Page && $page->id && !$selectable->has($page) && $secretPages->hidesFrom($page)) {
+			$selectable->add($page);
+		}
+	}
+	$event->return = $selectable;
+}, ['priority' => 200]);
+
+// A stored reference to a secret page shows a placeholder instead of its
+// title (select, checkboxes, radios, asm select).
+$wire->addHookAfter('InputfieldPage::renderPageLabel', function (HookEvent $event) use ($secretPages) {
+	$page = $event->arguments(0);
+	if ($page instanceof Page && $secretPages->hidesFrom($page)) {
+		$event->return = $secretPages->getPlaceholderLabel();
+	}
+});
+
+// Locked or read-only page fields render their stored pages themselves.
+$wire->addHookBefore('InputfieldPage::renderValue', function (HookEvent $event) use ($secretPages) {
+	$inputfield = $event->object;
+	$value = $inputfield->attr('value');
+	if ($secretPages->withoutHiddenPages($value) === $value) {
+		return;
+	}
+
+	$labelFormat = $inputfield->labelFieldName === '.' ? (string) $inputfield->labelFieldFormat : '';
+	$labelField = $inputfield->labelFieldName && $inputfield->labelFieldName !== '.' ? $inputfield->labelFieldName : 'title';
+	$sanitizer = $event->wire('sanitizer');
+	$label = function (Page $page) use ($secretPages, $labelFormat, $labelField, $sanitizer): string {
+		if ($secretPages->hidesFrom($page)) {
+			return $sanitizer->entities($secretPages->getPlaceholderLabel());
+		}
+		$of = $page->of();
+		$page->of(true);
+		$text = $labelFormat ? $page->getText($labelFormat, true, true) : (string) $page->get($labelField . '|name');
+		$page->of($of);
+
+		return strlen($text) ? $text : (string) $page->name;
+	};
+
+	if ($value instanceof Page) {
+		$out = $label($value);
+	} else {
+		$out = '<ul class="PageArray pw-bullets">';
+		foreach ($value as $page) {
+			$out .= '<li>' . $label($page) . '</li>';
+		}
+		$out .= '</ul>';
+	}
+	$event->replace = true;
+	$event->return = $out;
+});
+
+// Formatted values of page reference fields (Lister columns, markup of
+// field tags) leave out pages the user may not see, in the admin. Not for
+// system fields: the permissions of roles are read through here while the
+// permissions of the user are checked.
+$wire->addHookAfter('FieldtypePage::formatValue', function (HookEvent $event) use ($secretPages) {
+	static $running = false;
+	$field = $event->arguments(1);
+	if ($running || !($field instanceof Field) || ($field->flags & Field::flagSystem) || !$secretPages->isAdminRequest()) {
+		return;
+	}
+	$running = true;
+	try {
+		$value = $event->return;
+		$visible = $secretPages->withoutHiddenPages($value);
+		if ($visible !== $value) {
+			$event->return = $visible instanceof Page || $visible instanceof PageArray
+				? $visible
+				: $event->object->getBlankValue($event->arguments(0), $field);
+		}
+	} finally {
+		$running = false;
+	}
+});
+
+// The page search of the admin (autocomplete, ?get=<field>) returns stored
+// page references of its matches unformatted. Pages the user may not see are
+// taken out of its JSON answer.
+$wire->addHookAfter('ProcessPageSearch::executeFor', function (HookEvent $event) use ($secretPages) {
+	$out = $event->return;
+	if ($secretPages->maySee() || !is_string($out) || !$event->wire('config')->ajax) {
+		return;
+	}
+	$data = json_decode($out, true);
+	if (!is_array($data) || !isset($data['matches']) || !is_array($data['matches'])) {
+		return;
+	}
+
+	$pages = $event->wire('pages');
+	$isHidden = function ($item) use ($pages, $secretPages): bool {
+		return is_array($item) && isset($item['id'], $item['template'], $item['path'])
+			&& $secretPages->hidesFrom($pages->get((int) $item['id']));
+	};
+	$clean = function (array $values) use (&$clean, $isHidden): array {
+		$isList = array_is_list($values);
+		foreach ($values as $key => $item) {
+			if ($isHidden($item)) {
+				if ($isList) {
+					unset($values[$key]);
+				} else {
+					$values[$key] = null;
+				}
+			} elseif (is_array($item)) {
+				$values[$key] = $clean($item);
+			}
+		}
+
+		return $isList ? array_values($values) : $values;
+	};
+	foreach ($data['matches'] as $index => $match) {
+		if (!is_array($match)) {
+			continue;
+		}
+		foreach ($match as $key => $item) {
+			if (in_array($key, ['id', 'parent_id', 'template', 'path', 'name'], true)) {
+				continue;
+			}
+			if ($isHidden($item)) {
+				$data['matches'][$index][$key] = null;
+			} elseif (is_array($item)) {
+				$data['matches'][$index][$key] = $clean($item);
+			}
+		}
+	}
+	$event->return = json_encode($data);
+});
+
+// The page list multiple select reads the titles of its stored pages itself.
+$wire->addHookAfter('InputfieldPageListSelectMultiple::render', function (HookEvent $event) use ($secretPages) {
+	$value = $event->object->attr('value');
+	if ($secretPages->maySee() || !is_array($value)) {
+		return;
+	}
+
+	$out = (string) $event->return;
+	$placeholder = $event->wire('sanitizer')->entities($secretPages->getPlaceholderLabel());
+	foreach ($value as $id) {
+		$page = $event->wire('pages')->get((int) $id);
+		if (!$page->id || !$secretPages->hidesFrom($page)) {
+			continue;
+		}
+		$out = preg_replace(
+			"#(<span class='itemValue'>" . (int) $page->id . "</span><span class='itemLabel'>).*?(</span>)#s",
+			'${1}' . $placeholder . '${2}',
+			$out
+		);
+	}
+	$event->return = $out;
+});
+
+// Searches in the admin (quick search, Lister, autocomplete and link dialog,
+// parent choice when adding a page) leave secret pages out. Only admin
+// requests: the API checks viewable() of every page itself, and its counts
+// and pages stay as they are.
+$wire->addHookAfter('PageFinder::getQueryAllowedTemplatesWhere', function (HookEvent $event) use ($secretPages) {
+	$event->return = $secretPages->restrictFindWhere((string) $event->return);
+});
+
+// Secret pages cannot be listed, edited, cloned or get children. Moving,
+// sorting, publishing, trashing and deleting depend on editable() in
+// ProcessWire. Listing covers pages below an unpublished project, which
+// ProcessWire and PageAccessReleasetime would still list.
+foreach (['listable', 'editable', 'addable', 'cloneable'] as $permission) {
+	$wire->addHookAfter('Page::' . $permission, function (HookEvent $event) use ($secretPages) {
+		if ($event->return && $secretPages->hidesFrom($event->object)) {
+			$event->return = false;
+		}
+	});
+}
+
+// The image dialog of the editor checks only "page-view" of the page whose
+// images it shows.
+$denySecretImages = function (HookEvent $event) use ($secretPages) {
+	$property = new \ReflectionProperty($event->object, 'masterPage');
+	$property->setAccessible(true);
+	$page = $property->getValue($event->object);
+	if ($page instanceof Page && $page->id && $secretPages->hidesFrom($page)) {
+		throw new WirePermissionException($secretPages->getNoAccessMessage());
+	}
+};
+foreach (['execute', 'executeEdit', 'executeResize', 'executeVariations'] as $method) {
+	$wire->addHookBefore('ProcessPageEditImageSelect::' . $method, $denySecretImages);
+}
+
+// The page tree names the URL of a page that the user may not list. It gets
+// a message without the page instead, the same for every such page.
+$wire->addHookBefore('ProcessPageList::execute', function (HookEvent $event) use ($secretPages) {
+	$id = (int) $event->object->id;
+	if (!$id) {
+		$id = (int) $event->wire('input')->get('id');
+	}
+	$page = $event->wire('pages')->get('id=' . ($id > 0 ? $id : 1) . ', status<' . Page::statusMax);
+	if (!$page->id || !$page->listable()) {
+		throw new WirePermissionException($secretPages->getNoAccessMessage());
+	}
+});
+
+// Adding a page to a parent and moving or sorting pages name the path of a
+// parent the user may not add to. Parents the user may not list get the same
+// message as the page tree instead.
+$denyUnlistedParent = function (int $parentId) use ($secretPages, $wire): void {
+	if ($parentId < 1) {
+		return;
+	}
+	$parent = $wire->pages->get('id=' . $parentId . ', status<' . Page::statusMax);
+	if (!$parent->id || !$parent->listable()) {
+		throw new WirePermissionException($secretPages->getNoAccessMessage());
+	}
+};
+$wire->addHookBefore('ProcessPageAdd::execute', function (HookEvent $event) use ($denyUnlistedParent) {
+	$input = $event->wire('input');
+	$denyUnlistedParent((int) ($input->post('parent_id') ?: $input->get('parent_id')));
+});
+$wire->addHookBefore('ProcessPageSort::execute', function (HookEvent $event) use ($denyUnlistedParent) {
+	$input = $event->wire('input');
+	$denyUnlistedParent((int) $input->post('parent_id'));
+	$denyUnlistedParent((int) $input->post('id'));
+});
+
+// Files of secret pages are not public: with $config->pagefileSecure,
+// ProcessWire moves their directory to the secured one (prefix "-"), which the
+// web server does not deliver. Repeater items ask the page that holds them.
+$wire->addHookAfter('Page::isPublic', function (HookEvent $event) use ($secretPages) {
+	if ($event->return && $secretPages->isSecret($event->object)) {
+		$event->return = false;
+	}
+});
+
+// ProcessWire moves a directory only when the files of that page are used. A
+// change of a project moves the directories of all its pages at once, and
+// forgets the known secret projects.
+// Pages with tags decide which tags are secret.
+$wire->addHookAfter('Pages::saved', function (HookEvent $event) use ($secretPages) {
+	$page = $event->arguments(0);
+	if (!($page instanceof Page) || !$page->template) {
+		return;
+	}
+	if ($page->template->name === SecretPages::PROJECT_TEMPLATE) {
+		$secretPages->clearCache();
+		$secretPages->syncFileDirectories($page);
+	} elseif ($page->template->hasField(SecretPages::TAGS_FIELD)) {
+		$secretPages->clearCache();
+	}
+});
+$wire->addHookAfter('Pages::deleted', function (HookEvent $event) use ($secretPages) {
+	$page = $event->arguments(0);
+	if ($page instanceof Page && $page->template
+		&& ($page->template->name === SecretPages::PROJECT_TEMPLATE || $page->template->hasField(SecretPages::TAGS_FIELD))) {
+		$secretPages->clearCache();
+	}
+});
+
+// ProcessWire loads page reference fields without unpublished pages (unless
+// the field allows them), so they never reach the editor, and the next save of
+// the field removed them from the database. Stored unpublished pages stay
+// stored; what the field returns stays as it is. Not for system fields.
+$wire->addHookAfter('FieldtypePage::sleepValue', function (HookEvent $event) {
+	$page = $event->arguments(0);
+	$field = $event->arguments(1);
+	if (!($page instanceof Page) || !$page->id || !($field instanceof Field) || ($field->flags & Field::flagSystem)) {
+		return;
+	}
+	$context = $field->hasContext($page) ? $field->getContext($page) : $field;
+	if ($context->get('allowUnpub')) {
+		return;
+	}
+
+	$database = $event->wire('database');
+	$table = $database->escapeTable($field->getTable());
+	$query = $database->prepare("SELECT data FROM `$table` WHERE pages_id=:id ORDER BY sort");
+	$query->execute([':id' => (int) $page->id]);
+	$stored = array_map('intval', $query->fetchAll(\PDO::FETCH_COLUMN));
+	$ids = array_map('intval', (array) $event->return);
+	$missing = array_values(array_diff($stored, $ids));
+	if (!$missing) {
+		return;
+	}
+
+	$isSingle = $context->get('derefAsPage') > 0;
+	if ($isSingle && $ids) {
+		// A single page field got another page: that one replaces the stored one.
+		return;
+	}
+	$kept = [];
+	foreach ($event->wire('pages')->getById($missing, ['getNumChildren' => false]) as $missingPage) {
+		if ($missingPage->hasStatus(Page::statusUnpublished) && !$missingPage->isTrash()) {
+			$kept[] = (int) $missingPage->id;
+		}
+	}
+	if (!$kept) {
+		return;
+	}
+	if ($isSingle) {
+		$event->return = [reset($kept)];
+
+		return;
+	}
+
+	// Keep them at their stored places.
+	foreach ($stored as $position => $id) {
+		if (in_array($id, $kept, true)) {
+			array_splice($ids, min($position, count($ids)), 0, [$id]);
+		}
+	}
+	$event->return = $ids;
+});
 
 // Add the brand name after the title.
 $wire->addHookAfter('SeoMaestro::renderSeoDataValue', function (HookEvent $event) {
@@ -223,4 +581,27 @@ $wire->addHookAfter('ProcessPageEdit::getSubmitActions', function (HookEvent $ev
 	}
 	unset($actions['view']);
 	$event->return = $actions;
+});
+
+// Files of pages that are not public (in preparation, locked, below an
+// unpublished parent) are not stored by any cache, also not in the browser
+// of a user who may see them. AppApiFile sets its own Cache-Control header
+// right before it sends the file, so the header is replaced when the
+// response headers go out. Error responses keep their headers.
+$wire->addHookAfter('AppApiFile::isFileAccessible', function (HookEvent $event) {
+	$accessPage = $event->arguments(1);
+	if (!$event->return || !($accessPage instanceof Page)) {
+		return;
+	}
+
+	$visibility = $event->wire('modules')->get('Twack')->getService('PublicVisibilityService');
+	if ($visibility->isPublicPage($accessPage)) {
+		return;
+	}
+
+	header_register_callback(function () {
+		if (in_array(http_response_code(), [200, 206, 304], true)) {
+			header('Cache-Control: private, no-store');
+		}
+	});
 });
