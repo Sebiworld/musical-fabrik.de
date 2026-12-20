@@ -568,6 +568,7 @@ final class Fixtures {
 	public const FILE_PAGE_NAME = 'test-fixture-file-page';
 	public const FILE_UNPUBLISHED_PAGE_NAME = 'test-fixture-file-unpublished';
 	public const FILE_NOT_RELEASED_PAGE_NAME = 'test-fixture-file-not-released';
+	public const FILE_BELOW_UNPUBLISHED_PAGE_NAME = 'test-fixture-file-below-unpublished';
 	public const SMALL_IMAGE = 'test-fixture-small.jpg';
 	public const LARGE_IMAGE = 'test-fixture-large.jpg';
 	public const SMALL_IMAGE_SIZE = [600, 400];
@@ -578,6 +579,7 @@ final class Fixtures {
 	 * - page: published, SMALL_IMAGE in main_image, LARGE_IMAGE in card_image
 	 * - unpublished: unpublished, SMALL_IMAGE in main_image
 	 * - not_released: published, release time in the future, SMALL_IMAGE in main_image
+	 * - below_unpublished: published, below the page "unpublished", SMALL_IMAGE in main_image
 	 * Remove them again with deleteFileTree().
 	 *
 	 * The test database shares site/assets/files with the development
@@ -605,6 +607,7 @@ final class Fixtures {
 			'releasetime_start_activate' => 1,
 			'releasetime_start' => 4102444800,
 		]);
+		$p['below_unpublished'] = self::newPage('default_page', $p['unpublished'], self::FILE_BELOW_UNPUBLISHED_PAGE_NAME, 'Test Fixture File Below Unpublished');
 
 		foreach ($p as $page) {
 			self::assertFilesDirectoryIsFree($page);
@@ -614,6 +617,7 @@ final class Fixtures {
 		self::addImage($p['page'], 'card_image', $large);
 		self::addImage($p['unpublished'], 'main_image', $small);
 		self::addImage($p['not_released'], 'main_image', $small);
+		self::addImage($p['below_unpublished'], 'main_image', $small);
 
 		unlink($small);
 		unlink($large);
@@ -624,7 +628,7 @@ final class Fixtures {
 
 	/**
 	 * Removes the pages of createFileTree(), also leftovers of an aborted
-	 * earlier run.
+	 * earlier run. The page below "unpublished" goes together with it.
 	 */
 	public static function deleteFileTree(): void {
 		$pages = wire('pages');
@@ -1013,6 +1017,165 @@ final class Fixtures {
 		}
 	}
 
+	public const SECRET_PREFIX = 'test-fixture-secret-';
+	public const SECRET_IMAGE = 'test-fixture-secret-image.jpg';
+	public const SECRET_ITEM_IMAGE = 'test-fixture-secret-item.jpg';
+	public const SECRET_PROJECT_TITLES = [
+		'not_released' => 'Test Fixture Secret Not Released Project',
+		'unpublished' => 'Test Fixture Secret Unpublished Project',
+		'public' => 'Test Fixture Secret Public Project',
+	];
+
+	/**
+	 * Creates three projects with the same pages below them, for the rules of
+	 * secret projects (SecretPages). Keys:
+	 * - "<state>": the project, title from SECRET_PROJECT_TITLES
+	 *   - not_released: published, release time in the future
+	 *   - unpublished: unpublished, no release time
+	 *   - public: published, no release time (control)
+	 * - "<state>_info": page below the project with SECRET_IMAGE in main_image
+	 * - "<state>_item": contents item of the info page with SECRET_ITEM_IMAGE
+	 * - "<state>_article": article in the news container, a page without
+	 *   children
+	 * - "<state>_portrait": portrait in the portraits container
+	 * Remove them again with deleteSecretPagesTree().
+	 *
+	 * @return array<string, Page>
+	 */
+	public static function createSecretPagesTree(): array {
+		self::deleteSecretPagesTree();
+
+		$pages = wire('pages');
+		$p = [];
+		foreach (self::SECRET_PROJECT_TITLES as $state => $title) {
+			$name = self::SECRET_PREFIX . str_replace('_', '-', $state);
+			$values = $state === 'not_released' ? ['releasetime_start_activate' => 1, 'releasetime_start' => 4102444800] : [];
+			$project = self::newPage('project', $pages->get('template=projects_container'), $name . '-project', $title, $values, $state === 'unpublished');
+			$p[$state] = $project;
+
+			$info = self::newPage('default_page', $project, $name . '-info', 'Test Fixture Secret Info');
+			self::addGeneratedImage($info, 'main_image', self::SECRET_IMAGE, 300, 200);
+			$info = $pages->get('id=' . $info->id . ', include=all');
+			$info->of(false);
+			$item = $info->contents->getNewItem();
+			$item->of(false);
+			// Matrix type with an image field.
+			$item->repeater_matrix_type = 6;
+			$item->save();
+			$pages->save($info, ['quiet' => true]);
+			self::addGeneratedImage($item, 'image', self::SECRET_ITEM_IMAGE, 320, 200);
+			$p[$state . '_info'] = $pages->get('id=' . $info->id . ', include=all');
+			$p[$state . '_item'] = $pages->get('id=' . $item->id . ', include=all');
+
+			$articles = self::container('articles_container', $project, 'aktuelles', 'Aktuelles');
+			$p[$state . '_article'] = self::newPage('article', $articles, $name . '-article', 'Test Fixture Secret Article');
+			$portraits = self::container('portraits_container', $project, 'portraits', 'Portraits');
+			$p[$state . '_portrait'] = self::newPage('portrait', $portraits, $name . '-portrait', 'Test Fixture Secret Portrait');
+		}
+
+		return $p;
+	}
+
+	/**
+	 * Removes the pages of createSecretPagesTree(), also leftovers of an
+	 * aborted earlier run. The tag pages of the projects have the same name
+	 * prefix.
+	 */
+	public static function deleteSecretPagesTree(): void {
+		self::deleteByPrefix(self::SECRET_PREFIX);
+	}
+
+	public const UNPUB_REFS_PREFIX = 'test-fixture-unpub-refs-';
+	public const FORMS_CLEANUP_PREFIX = 'test-fixture-forms-cleanup-';
+
+	/**
+	 * A published project with an event (multi page field "seasons") and
+	 * three pages below the project to reference. Keys: "project", "event",
+	 * "unpublished" (status unpublished), "published", "other". Remove them
+	 * again with deleteUnpublishedReferencesTree().
+	 *
+	 * @return array<string, Page>
+	 */
+	public static function createUnpublishedReferencesTree(): array {
+		self::deleteUnpublishedReferencesTree();
+
+		$pages = wire('pages');
+		$project = self::newPage('project', $pages->get('template=projects_container'), self::UNPUB_REFS_PREFIX . 'project', 'Test Fixture Unpub Refs Project');
+		$events = self::container('events_container', $project, 'termine', 'Termine');
+		$p = [
+			'project' => $project,
+			'event' => self::newPage('event', $events, self::UNPUB_REFS_PREFIX . 'event', 'Test Fixture Unpub Refs Event'),
+		];
+		foreach (['unpublished' => true, 'published' => false, 'other' => false] as $key => $unpublished) {
+			$p[$key] = self::newPage('default_page', $project, self::UNPUB_REFS_PREFIX . $key, 'Test Fixture Unpub Refs ' . ucfirst($key), [], $unpublished);
+		}
+
+		return $p;
+	}
+
+	/**
+	 * Removes the pages of createUnpublishedReferencesTree(), also leftovers.
+	 */
+	public static function deleteUnpublishedReferencesTree(): void {
+		self::deleteByPrefix(self::UNPUB_REFS_PREFIX);
+	}
+
+	/**
+	 * Two projects ("not_released": release time in the future, "public"),
+	 * each with a forms container (cleanup on) that holds a contact form entry
+	 * created three weeks ago and one created now. Keys: "<state>",
+	 * "<state>_container", "<state>_old", "<state>_new". Remove them again with
+	 * deleteFormsCleanupTree().
+	 *
+	 * @return array<string, Page>
+	 */
+	public static function createFormsCleanupTree(): array {
+		self::deleteFormsCleanupTree();
+
+		$pages = wire('pages');
+		$p = [];
+		foreach (['not_released', 'public'] as $state) {
+			$name = self::FORMS_CLEANUP_PREFIX . str_replace('_', '-', $state);
+			$values = $state === 'not_released' ? ['releasetime_start_activate' => 1, 'releasetime_start' => 4102444800] : [];
+			$project = self::newPage('project', $pages->get('template=projects_container'), $name . '-project', 'Test Fixture Forms Cleanup ' . ucfirst(str_replace('_', ' ', $state)), $values);
+			$container = self::container('forms_container', $project, 'formulare', 'Formulare');
+			$container->of(false);
+			$container->cleanup = 1;
+			$pages->save($container, ['quiet' => true]);
+
+			$old = self::newPage('form_contact', $container, $name . '-old', 'Test Fixture Forms Cleanup Old');
+			$old->created = strtotime('-3 weeks');
+			$pages->save($old, ['quiet' => true]);
+
+			$p[$state] = $project;
+			$p[$state . '_container'] = $container;
+			$p[$state . '_old'] = $old;
+			$p[$state . '_new'] = self::newPage('form_contact', $container, $name . '-new', 'Test Fixture Forms Cleanup New');
+		}
+
+		return $p;
+	}
+
+	/**
+	 * Removes the pages of createFormsCleanupTree(), also leftovers.
+	 */
+	public static function deleteFormsCleanupTree(): void {
+		self::deleteByPrefix(self::FORMS_CLEANUP_PREFIX);
+	}
+
+	/**
+	 * Deletes projects and tag pages whose name starts with the prefix, with
+	 * everything below them.
+	 */
+	private static function deleteByPrefix(string $prefix): void {
+		$pages = wire('pages');
+		foreach ($pages->find('template=project|tag, name^=' . $prefix . ', include=all, sort=id') as $page) {
+			if ($pages->get('id=' . $page->id . ', include=all')->id) {
+				$pages->delete($page, true);
+			}
+		}
+	}
+
 	public const LINK_PREVIEW_PREFIX = 'test-fixture-link-preview-';
 	public const LINK_PREVIEW_SPECIAL_TITLE = 'Zitat "A" & B < C';
 	public const LINK_PREVIEW_SPECIAL_DESCRIPTION = 'Text "x" & y < z';
@@ -1317,6 +1480,202 @@ final class Fixtures {
 		}
 	}
 
+	public const ALERTS_PREFIX = 'test-fixture-alerts';
+	public const ALERT_PROJECT_FIELD = 'alert_project';
+	public const ALERT_ICON_FIELD = 'alert_icon';
+	public const ALERT_ICON_OPTIONS = "1=calendar|Kalender\n2=ticket|Ticket\n3=star|Stern\n4=megaphone|Megafon\n5=musical-notes|Noten\n6=people|Personen\n7=gift|Geschenk\n8=heart|Herz\n9=mail|Brief\n10=time|Uhr\n11=information-circle|Info\n12=warning|Warnung";
+
+	/**
+	 * Makes sure the fields alert_project (single page reference to a
+	 * project, NullPage when empty) and alert_icon (select with twelve icon
+	 * names) exist in the test database. Both are added to repeater_alerts,
+	 * only alert_icon to repeater_global_alerts. Does nothing when this is
+	 * done already and refuses to touch any database other than mf_test.
+	 */
+	public static function ensureAlertFields(): void {
+		$database = wire('database')->query('SELECT DATABASE()')->fetchColumn();
+		if ($database !== 'mf_test') {
+			throw new \RuntimeException('Refusing to create a field outside of mf_test.');
+		}
+
+		$fields = wire('fields');
+
+		$projectField = $fields->get(self::ALERT_PROJECT_FIELD);
+		if (!$projectField) {
+			$projectField = new Field();
+			$projectField->type = wire('modules')->get('FieldtypePage');
+			$projectField->name = self::ALERT_PROJECT_FIELD;
+			$projectField->label = 'Project';
+			$projectField->derefAsPage = \ProcessWire\FieldtypePage::derefAsPageOrNullPage;
+			$projectField->template_id = wire('templates')->get('project')->id;
+			$projectField->inputfield = 'InputfieldSelect';
+			$projectField->labelFieldName = 'title';
+			$fields->save($projectField);
+		}
+
+		$iconField = $fields->get(self::ALERT_ICON_FIELD);
+		if (!$iconField) {
+			$iconField = new Field();
+			$iconField->type = wire('modules')->get('FieldtypeOptions');
+			$iconField->name = self::ALERT_ICON_FIELD;
+			$iconField->label = 'Icon';
+			$iconField->inputfieldClass = 'InputfieldSelect';
+			$iconField->required = 0;
+			$fields->save($iconField);
+		}
+
+		$optionValues = [];
+		foreach ($iconField->type->manager->getOptions($iconField) as $option) {
+			$optionValues[(int) $option->id] = $option->value;
+		}
+		$expected = [];
+		foreach (explode("\n", self::ALERT_ICON_OPTIONS) as $line) {
+			[$id, $rest] = explode('=', $line, 2);
+			$expected[(int) $id] = explode('|', $rest, 2)[0];
+		}
+		if ($optionValues !== $expected) {
+			$iconField->type->manager->setOptionsString($iconField, self::ALERT_ICON_OPTIONS, false);
+			$fields->save($iconField);
+		}
+
+		foreach ([
+			'repeater_alerts' => [$projectField, $iconField],
+			'repeater_global_alerts' => [$iconField],
+		] as $templateName => $templateFields) {
+			$fieldgroup = wire('templates')->get($templateName)->fieldgroup;
+			$changed = false;
+			foreach ($templateFields as $field) {
+				if (!$fieldgroup->hasField($field)) {
+					$fieldgroup->add($field);
+					$changed = true;
+				}
+			}
+			if ($changed) {
+				$fieldgroup->save();
+			}
+		}
+	}
+
+	/**
+	 * Creates a page below the home page with alerts, and the projects they
+	 * link to. Returns the created pages by key. Remove them again with
+	 * deleteAlertTree().
+	 *
+	 * Projects:
+	 * - project: published, with a square logo, theme vars ("main" =
+	 *   #cc272a) and one global alert (global: icon ticket)
+	 * - project_unpublished: unpublished
+	 * - project_unreleased: release time in the future
+	 *
+	 * Alerts on page (field alerts):
+	 * - alert_visible_project: links project
+	 * - alert_unpublished_project: links project_unpublished
+	 * - alert_unreleased_project: links project_unreleased
+	 * - alert_icon: alert_icon calendar
+	 * - alert_ionicon: no alert_icon, ionicon star
+	 * - alert_ionicon_outside: no alert_icon, ionicon logo-facebook
+	 * - alert_legacy_color: theme_color bg
+	 * - alert_severity: alert_severity warning, nothing else
+	 * - alert_unpublished: unpublished alert
+	 *
+	 * @return array<string, Page>
+	 */
+	public static function createAlertTree(): array {
+		self::deleteAlertTree();
+		self::ensureAlertFields();
+
+		$pages = wire('pages');
+		$projects = $pages->get('template=projects_container');
+		$p = [];
+
+		// Saving a project creates a tag page named after its title, which
+		// gives it the same name prefix here.
+		$p['project'] = self::newPage('project', $projects, self::ALERTS_PREFIX . '-project', 'Test Fixture Alerts Project');
+		self::addGeneratedImage($p['project'], 'logo_square', self::ALERTS_PREFIX . '-logo.jpg', 400, 400);
+		$p['project']->of(false);
+		$row = $p['project']->theme_vars->makeBlankItem();
+		$row->name = 'main';
+		$row->value = '#cc272a';
+		$p['project']->theme_vars->add($row);
+		$pages->save($p['project'], ['quiet' => true]);
+
+		$p['project_unpublished'] = self::newPage('project', $projects, self::ALERTS_PREFIX . '-unpublished-project', 'Test Fixture Alerts Unpublished Project', [], true);
+		$p['project_unreleased'] = self::newPage('project', $projects, self::ALERTS_PREFIX . '-unreleased-project', 'Test Fixture Alerts Unreleased Project', [
+			'releasetime_start_activate' => 1,
+			'releasetime_start' => 4102444800,
+		]);
+
+		$p['page'] = self::newPage('default_page', $pages->get('/'), self::ALERTS_PREFIX, 'Test Fixture Alerts');
+
+		$alerts = [
+			'alert_visible_project' => [self::ALERT_PROJECT_FIELD => $p['project']],
+			'alert_unpublished_project' => [self::ALERT_PROJECT_FIELD => $p['project_unpublished']],
+			'alert_unreleased_project' => [self::ALERT_PROJECT_FIELD => $p['project_unreleased']],
+			'alert_icon' => [self::ALERT_ICON_FIELD => self::optionId(self::ALERT_ICON_FIELD, 'calendar')],
+			'alert_ionicon' => ['ionicon' => 'star'],
+			'alert_ionicon_outside' => ['ionicon' => 'logo-facebook'],
+			'alert_legacy_color' => ['theme_color' => self::optionId('theme_color', 'bg')],
+			'alert_severity' => ['alert_severity' => self::optionId('alert_severity', 'warning')],
+			'alert_unpublished' => [],
+		];
+		foreach ($alerts as $key => $values) {
+			$p[$key] = self::addAlert($p['page'], 'alerts', 'Test ' . $key, $values, $key === 'alert_unpublished');
+		}
+
+		$p['global'] = self::addAlert($p['project'], 'global_alerts', 'Test global alert', [
+			self::ALERT_ICON_FIELD => self::optionId(self::ALERT_ICON_FIELD, 'ticket'),
+		]);
+
+		return $p;
+	}
+
+	/**
+	 * Removes the pages of createAlertTree(), also leftovers of an aborted
+	 * earlier run. Repeater items go together with their page.
+	 */
+	public static function deleteAlertTree(): void {
+		$pages = wire('pages');
+		foreach ($pages->find('template=project|default_page|tag, name^=' . self::ALERTS_PREFIX . ', include=all, sort=id') as $page) {
+			if ($pages->get('id=' . $page->id . ', include=all')->id) {
+				$pages->delete($page, true);
+			}
+		}
+	}
+
+	/**
+	 * Id of the option with the given value of an options field.
+	 */
+	private static function optionId(string $fieldName, string $value): int {
+		$field = wire('fields')->get($fieldName);
+		foreach ($field->type->manager->getOptions($field) as $option) {
+			if ($option->value === $value) {
+				return (int) $option->id;
+			}
+		}
+
+		throw new \RuntimeException('Option ' . $value . ' of field ' . $fieldName . ' not found.');
+	}
+
+	private static function addAlert(Page $page, string $fieldName, string $title, array $values, bool $unpublished = false): Page {
+		$page->of(false);
+		$item = $page->get($fieldName)->getNew();
+		$item->title = $title;
+		$item->text = '<p>' . $title . '</p>';
+		foreach ($values as $field => $value) {
+			if (!$item->template->hasField($field)) {
+				throw new \RuntimeException('Field ' . $field . ' is missing on template ' . $item->template->name . '.');
+			}
+			$item->set($field, $value);
+		}
+		if ($unpublished) {
+			$item->addStatus(Page::statusUnpublished);
+		}
+		$item->save();
+		wire('pages')->save($page, ['quiet' => true]);
+
+		return $item;
+	}
+
 	/**
 	 * Adds a generated JPEG of the given size to an image field of a test
 	 * page. Stops (see assertFilesDirectoryIsFree()) if the files directory
@@ -1337,7 +1696,8 @@ final class Fixtures {
 
 	private static function assertFilesDirectoryIsFree(Page $page): void {
 		$base = wire('config')->paths->files;
-		foreach ([$base . $page->id . '/', $base . '.' . $page->id . '/'] as $dir) {
+		$securePrefix = (string) wire('config')->pagefileSecurePathPrefix;
+		foreach (array_unique([$base . $page->id . '/', $base . '.' . $page->id . '/', $base . $securePrefix . $page->id . '/']) as $dir) {
 			if (is_dir($dir) && count(array_diff(scandir($dir), ['.', '..'])) > 0) {
 				$page->of(false);
 				$page->name = 'test-fixture-file-id-conflict-' . $page->id;

@@ -21,7 +21,8 @@ class PerformancesService extends TwackComponent {
 	 * Returns the performance page if it may be shown to everyone, otherwise null.
 	 * Visible means: a published time_period below a published event, released
 	 * for guests, not locked by page access rules, in a project that the
-	 * current user may view.
+	 * current user may view (an unpublished project only for users who may
+	 * see secret projects).
 	 * @param int $id
 	 * @return Page|null
 	 */
@@ -66,7 +67,16 @@ class PerformancesService extends TwackComponent {
 			return false;
 		}
 
-		return $projectPage->viewable();
+		if ($projectPage->viewable()) {
+			return true;
+		}
+
+		// ProcessWire shows an unpublished page only to users who may edit it.
+		// Users who may see secret projects (SecretPages) get performances of
+		// an unpublished project like those of a project with a future release
+		// time; page access locks and release times of the project are part
+		// of viewable() of the performance above.
+		return $projectPage->isUnpublished() && !$projectPage->isTrash() && $this->wire('secretPages')->maySee();
 	}
 
 	/**
@@ -264,7 +274,11 @@ class PerformancesService extends TwackComponent {
 			'categories' => $eventsService->getPageLinksAjax($period->template->hasField('event_categories') ? $period->event_categories : []),
 			'location' => $this->getLocationAjax($period),
 			'roles' => $this->getRolesAjax($projectPage, $castPages, $seasonPages),
-			'seo' => $this->getService('SeoService')->getSeoAjax($period)
+			'seo' => $this->getService('SeoService')->getSeoAjax($period),
+			// Whether a guest may see the performance, the same for every
+			// viewer. Part of the hash, so that a client gets the new value
+			// when a project is released without any other change.
+			'is_public' => $this->getService('PublicVisibilityService')->isPublicPage($period)
 		];
 
 		$output['hash'] = md5(json_encode($output));
@@ -301,7 +315,9 @@ class PerformancesService extends TwackComponent {
 				'title' => $projectPage->title,
 				'url' => AppApi::getUrlRelativeToRoot($projectPage->url)
 			],
-			'casts' => $eventsService->getPageLinksAjax($this->getService('ProjectRolesService')->filterVisibleReferences($eventsService->getPerformanceCasts($period)))
+			'casts' => $eventsService->getPageLinksAjax($this->getService('ProjectRolesService')->filterVisibleReferences($eventsService->getPerformanceCasts($period))),
+			// Whether a guest may see the performance, as in getPerformanceAjax().
+			'is_public' => $this->getService('PublicVisibilityService')->isPublicPage($period)
 		];
 	}
 
