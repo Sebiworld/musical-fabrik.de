@@ -33,6 +33,9 @@ final class SecretPagesAdminTest extends TestCase {
 	/** @var array<string, Page> */
 	private static array $p = [];
 
+	/** @var array<string, Page> roles and permissions of the projects */
+	private static array $r = [];
+
 	/** @var array<string, User> */
 	private static array $users = [];
 
@@ -43,6 +46,7 @@ final class SecretPagesAdminTest extends TestCase {
 		try {
 			Fixtures::ensureAlertFields();
 			self::$p = Fixtures::createSecretPagesTree();
+			self::$r = Fixtures::createSecretProjectRoles(self::$p);
 			self::$users['editor'] = self::newUser('editor', 'redakteur');
 			self::$users['previewer'] = self::newUser('previewer', 'project-previewer');
 		} catch (\Throwable $e) {
@@ -392,6 +396,115 @@ final class SecretPagesAdminTest extends TestCase {
 		}
 	}
 
+	public function testPermissionChoiceOffersNoPermissionOfSecretProjects(): void {
+		$permission = fn (string $key) => self::$r['permission_' . $key];
+
+		$this->asUser('editor');
+		$this->inAdmin();
+		$inputfield = $this->permissionsInputfield([]);
+		$offered = array_keys($inputfield->getOptions());
+		foreach (self::SECRET_STATES as $state) {
+			self::assertNotContains($permission($state)->id, $offered, 'permission of the project ' . $state);
+		}
+		self::assertContains($permission('public')->id, $offered, 'permission of the public project');
+		self::assertContains($permission('shared')->id, $offered, 'A permission that a role of a public project grants as well stays.');
+		self::assertContains(wire('permissions')->get('page-edit')->id, $offered, 'permissions of roles without project');
+		$output = $inputfield->render();
+		foreach (self::SECRET_STATES as $state) {
+			self::assertStringNotContainsString($permission($state)->name, $output, $state);
+			self::assertStringNotContainsString(Fixtures::SECRET_PROJECT_TITLES[$state], $output, $state);
+		}
+		self::assertStringContainsString($permission('public')->name, $output, 'The instrument: names of the options are shown.');
+
+		// A stored permission of a secret project stays chosen, without its name.
+		$stored = $permission('not_released');
+		$inputfield = $this->permissionsInputfield([$stored->id]);
+		self::assertTrue($inputfield->isOption($stored->id), 'The stored permission stays an option.');
+		self::assertSame(wire('secretPages')->getPlaceholderLabel(), $inputfield->optionLabel($stored->id));
+		self::assertNotContains($permission('unpublished')->id, array_keys($inputfield->getOptions()));
+		$output = $inputfield->render();
+		self::assertStringNotContainsString($stored->name, $output);
+		self::assertStringContainsString(wire('secretPages')->getPlaceholderLabel(), $output);
+		$inputfield->processInput(self::input([$inputfield->attr('name') => [(string) $stored->id]]));
+		self::assertContains($stored->id, array_map('intval', (array) $inputfield->attr('value')), 'stored permission after saving');
+
+		foreach (['previewer', 'superuser'] as $who) {
+			$this->asUser($who);
+			$this->inAdmin();
+			$offered = array_keys($this->permissionsInputfield([])->getOptions());
+			foreach (self::SECRET_STATES as $state) {
+				self::assertContains($permission($state)->id, $offered, $who . ' ' . $state);
+			}
+		}
+	}
+
+	public function testPermissionChoiceOffersNoPermissionThatNoRoleGrants(): void {
+		$loose = self::$r['permission_loose'];
+		$placeholder = wire('secretPages')->getPlaceholderLabel();
+
+		$this->asUser('editor');
+		$this->inAdmin();
+		$inputfield = $this->permissionsInputfield([]);
+		$offered = array_keys($inputfield->getOptions());
+		self::assertNotContains($loose->id, $offered, 'permission that no role grants');
+		self::assertContains(self::$r['permission_unlisted']->id, $offered, 'A permission of a role without project stays.');
+		self::assertStringNotContainsString($loose->name, $inputfield->render());
+
+		// A stored one stays chosen, without its name, also after saving.
+		$inputfield = $this->permissionsInputfield([$loose->id]);
+		self::assertSame($placeholder, $inputfield->optionLabel($loose->id));
+		$output = $inputfield->render();
+		self::assertStringNotContainsString($loose->name, $output);
+		self::assertStringContainsString($placeholder, $output);
+		$inputfield->processInput(self::input([$inputfield->attr('name') => [(string) $loose->id]]));
+		self::assertContains($loose->id, array_map('intval', (array) $inputfield->attr('value')), 'stored permission after saving');
+
+		foreach (['previewer', 'superuser'] as $who) {
+			$this->asUser($who);
+			$this->inAdmin();
+			$inputfield = $this->permissionsInputfield([]);
+			self::assertContains($loose->id, array_keys($inputfield->getOptions()), $who);
+			self::assertStringContainsString($loose->name, $inputfield->render(), $who);
+		}
+	}
+
+	public function testListerColumnAndSearchShowNoNameOfAStoredPermission(): void {
+		// Editors may pick the column pageaccess_permissions in the Lister. The
+		// formatted value is an array of permissions, which the Lister and the
+		// page search print as ids only, never with names or titles.
+		$hidden = [self::$r['permission_not_released'], self::$r['permission_loose']];
+		$shown = self::$r['permission_public'];
+		$page = self::page('public_info');
+		$page->of(false);
+		$page->set('pageaccess_permissions', [$hidden[0]->id, $hidden[1]->id, $shown->id]);
+		$page->set('pageaccess_permissions_activate', 0);
+		wire('pages')->save($page, ['quiet' => true]);
+		try {
+			$this->asUser('editor');
+			$this->inAdmin();
+			$lister = self::process('ProcessPageLister');
+			self::assertArrayHasKey('pageaccess_permissions', $lister->buildColumnsField()->getOptions(), 'The editor may choose the column.');
+			$lister->columns = ['title', 'pageaccess_permissions'];
+			$outputs = [
+				'Lister' => $lister->renderResults('id=' . $page->id . ', include=unpublished'),
+				'page search' => $this->searchJson(['id' => (string) $page->id, 'get' => 'pageaccess_permissions']),
+			];
+			foreach ($outputs as $where => $output) {
+				self::assertStringContainsString((string) $shown->id, $output, 'The instrument: ' . $where . ' prints the stored value.');
+				foreach ([...$hidden, $shown] as $permission) {
+					self::assertStringNotContainsString($permission->name, $output, $where);
+					self::assertStringNotContainsString($permission->title, $output, $where);
+				}
+			}
+		} finally {
+			wire('users')->setCurrentUser(self::superuser());
+			$page = self::page('public_info');
+			$page->of(false);
+			$page->set('pageaccess_permissions', []);
+			wire('pages')->save($page, ['quiet' => true]);
+		}
+	}
+
 	public function testAddingOrMovingIntoSecretParentsNamesNoPath(): void {
 		$this->asUser('editor');
 		$this->inAdmin();
@@ -641,6 +754,24 @@ final class SecretPagesAdminTest extends TestCase {
 	}
 
 	/**
+	 * Inputfield of the field pageaccess_permissions on the public info page,
+	 * with the given permission ids stored (in memory only), as the page
+	 * editor builds it.
+	 *
+	 * @param int[] $stored
+	 */
+	private function permissionsInputfield(array $stored): \ProcessWire\InputfieldSelect {
+		$page = self::page('public_info');
+		$page->of(false);
+		$page->set('pageaccess_permissions', $stored);
+		$inputfield = wire('fields')->get('pageaccess_permissions')->getInputfield($page);
+		self::assertInstanceOf(\ProcessWire\InputfieldSelect::class, $inputfield);
+		$inputfield->attr('value', $page->getUnformatted('pageaccess_permissions'));
+
+		return $inputfield;
+	}
+
+	/**
 	 * Ids the field offers on a new page of a template that carries it, below
 	 * the home page (outside of any project).
 	 *
@@ -828,11 +959,13 @@ final class SecretPagesAdminTest extends TestCase {
 
 	private static function cleanUp(): void {
 		wire('users')->setCurrentUser(self::superuser());
+		Fixtures::deleteSecretProjectRoles();
 		Fixtures::deleteSecretPagesTree();
 		foreach (wire('users')->find('name^=' . self::USER_PREFIX . ', include=all') as $user) {
 			wire('users')->delete($user);
 		}
 		self::$p = [];
+		self::$r = [];
 		self::$users = [];
 		wire('users')->setCurrentUser(wire('users')->getGuestUser());
 		wire('pages')->uncacheAll();
