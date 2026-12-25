@@ -8,7 +8,8 @@ class TagsField extends TwackComponent {
 
 		$useField = 'tags';
 		if ($this->page->template->hasField($useField) && $this->page->get($useField) instanceof PageArray) {
-			$this->tags = $this->page->get($useField);
+			// Without tags the current user may not see (tags of secret projects):
+			$this->tags = $this->wire('secretPages')->withoutHiddenPages($this->page->get($useField));
 		}
 
 		$this->searchPage = wire('pages')->find('template.name=search_page')->first();

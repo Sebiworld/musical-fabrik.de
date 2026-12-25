@@ -3,11 +3,14 @@
 declare(strict_types=1);
 namespace Tests\Api;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use ProcessWire\Page;
+use ProcessWire\PagefilesManager;
 use ProcessWire\User;
 use Tests\Support\AccessTokens;
 use Tests\Support\ApiTestCase;
 use Tests\Support\Fixtures;
+use Tests\Support\SiteClient;
 
 use function ProcessWire\wire;
 
@@ -43,6 +46,16 @@ final class SecretPagesFilesTest extends ApiTestCase {
 				throw $e;
 			}
 		}
+
+		// Every test starts with the files of the secret pages in the secured directory.
+		wire('pages')->uncacheAll();
+		foreach (self::SECRET_STATES as $state) {
+			foreach (['_info' => Fixtures::SECRET_IMAGE, '_item' => Fixtures::SECRET_ITEM_IMAGE] as $suffix => $file) {
+				$page = self::$p[$state . $suffix];
+				PagefilesManager::_path(wire('pages')->get('id=' . $page->id . ', include=all'));
+				self::assertFileExists(self::securePath($page) . $file, 'precondition ' . $state . $suffix);
+			}
+		}
 	}
 
 	public static function tearDownAfterClass(): void {
@@ -67,6 +80,89 @@ final class SecretPagesFilesTest extends ApiTestCase {
 			$response = $this->fileRequest(self::$p['public' . $suffix]->id . '/' . $file);
 			self::assertSame(200, $response['status'], 'direct URL public' . $suffix);
 			self::assertStringStartsWith('image/', $response['type'], 'direct URL public' . $suffix);
+		}
+	}
+
+	/**
+	 * Every request gets the same answer.
+	 */
+	public function testRepeatedGuestRequestsGetNoFileOfASecretProject(): void {
+		foreach (self::SECRET_STATES as $state) {
+			$page = self::$p[$state . '_info'];
+
+			foreach ([Fixtures::SECRET_IMAGE, Fixtures::SECRET_IMAGE, 'test-fixture-unknown.jpg', Fixtures::SECRET_IMAGE] as $index => $file) {
+				$response = $this->fileRequest($page->id . '/' . $file);
+				self::assertSame(404, $response['status'], $state . ' request ' . $index);
+				self::assertStringNotContainsString('image/', $response['type'], $state . ' request ' . $index);
+			}
+			self::assertOnlySecured($page, $state);
+		}
+
+		// Control: the files of a public project stay available.
+		$page = self::$p['public_info'];
+		foreach (['first', 'second', 'third'] as $request) {
+			$response = $this->fileRequest($page->id . '/' . Fixtures::SECRET_IMAGE);
+			self::assertSame(200, $response['status'], 'public, ' . $request . ' request');
+			self::assertStringStartsWith('image/', $response['type'], 'public, ' . $request . ' request');
+		}
+	}
+
+	/**
+	 * @return array<string, array{string, string}>
+	 */
+	public static function secretFiles(): array {
+		return [
+			'page of a project that is not released' => ['not_released_info', Fixtures::SECRET_IMAGE],
+			'content item of a project that is not released' => ['not_released_item', Fixtures::SECRET_ITEM_IMAGE],
+			'page of an unpublished project' => ['unpublished_info', Fixtures::SECRET_IMAGE],
+			'content item of an unpublished project' => ['unpublished_item', Fixtures::SECRET_ITEM_IMAGE],
+		];
+	}
+
+	/**
+	 * The files stay in the secured directory. The modification time of the
+	 * files directory tells whether something was moved.
+	 */
+	#[DataProvider('secretFiles')]
+	public function testFilesOfASecretProjectStaySecured(string $key, string $file): void {
+		$files = rtrim(wire('config')->paths->files, '/');
+		$before = time() - 3600;
+		self::assertTrue(touch($files, $before));
+
+		$response = $this->fileRequest(self::$p[$key]->id . '/' . $file);
+
+		clearstatcache();
+		self::assertSame(404, $response['status']);
+		self::assertSame($before, filemtime($files), 'A files directory was moved.');
+		self::assertOnlySecured(self::$p[$key], $key);
+	}
+
+	#[DataProvider('secretFiles')]
+	public function testManyGuestRequestsGetNoFileOfASecretProject(string $key, string $file): void {
+		$responses = $this->parallelFileRequests(self::$p[$key]->id . '/' . $file, 30);
+
+		self::assertSame([404 => 30], array_count_values(array_column($responses, 'status')));
+		self::assertSame([], array_filter($responses, fn (array $response) => str_starts_with($response['type'], 'image/')));
+		self::assertOnlySecured(self::$p[$key], $key);
+	}
+
+	public function testLoggedInUsersWhoMaySeeThePageGetTheFileByItsDirectUrl(): void {
+		$previewer = $this->loggedInClient('previewer');
+		$editor = $this->loggedInClient('editor');
+
+		foreach (self::SECRET_STATES as $state) {
+			$page = self::$p[$state . '_info'];
+			$path = '/site/assets/files/' . $page->id . '/' . Fixtures::SECRET_IMAGE;
+
+			$response = $previewer->request($path);
+			self::assertSame(200, $response['status'], 'previewer ' . $state);
+			self::assertStringStartsWith('image/', $response['type'], 'previewer ' . $state);
+
+			$response = $editor->request($path);
+			self::assertSame(404, $response['status'], 'editor ' . $state);
+			self::assertStringNotContainsString('image/', $response['type'], 'editor ' . $state);
+
+			self::assertOnlySecured($page, $state);
 		}
 	}
 
@@ -138,6 +234,72 @@ final class SecretPagesFilesTest extends ApiTestCase {
 		curl_close($ch);
 
 		return $result;
+	}
+
+	/**
+	 * Several guest requests for the same file.
+	 *
+	 * @return array<int, array{status: int, type: string}>
+	 */
+	private function parallelFileRequests(string $path, int $count): array {
+		$multi = curl_multi_init();
+		$handles = [];
+		for ($i = 0; $i < $count; $i++) {
+			$handles[$i] = curl_init(SiteClient::siteUrl() . '/site/assets/files/' . $path);
+			curl_setopt_array($handles[$i], [
+				CURLOPT_RETURNTRANSFER => true,
+				CURLOPT_SSL_VERIFYPEER => false,
+				CURLOPT_SSL_VERIFYHOST => false,
+				CURLOPT_CONNECTTIMEOUT => 5,
+				CURLOPT_TIMEOUT => 60,
+				CURLOPT_FRESH_CONNECT => true,
+				CURLOPT_FORBID_REUSE => true,
+			]);
+			curl_multi_add_handle($multi, $handles[$i]);
+		}
+		do {
+			$result = curl_multi_exec($multi, $running);
+			if ($running) {
+				curl_multi_select($multi, 1.0);
+			}
+		} while ($running && $result === CURLM_OK);
+
+		$responses = [];
+		foreach ($handles as $i => $handle) {
+			$responses[$i] = ['status' => (int) curl_getinfo($handle, CURLINFO_HTTP_CODE), 'type' => (string) curl_getinfo($handle, CURLINFO_CONTENT_TYPE)];
+			curl_multi_remove_handle($multi, $handle);
+			curl_close($handle);
+		}
+		curl_multi_close($multi);
+
+		return $responses;
+	}
+
+	/**
+	 * A client with a session of the test user (key of $userIds).
+	 */
+	private function loggedInClient(string $key): SiteClient {
+		$password = bin2hex(random_bytes(16));
+		$previous = wire('user');
+		wire('users')->setCurrentUser(self::superuser());
+		try {
+			$user = wire('users')->get('id=' . self::$userIds[$key]);
+			$user->of(false);
+			$user->pass = $password;
+			wire('users')->save($user);
+		} finally {
+			wire('users')->setCurrentUser($previous);
+		}
+		$client = new SiteClient();
+		$client->login($user->name, $password);
+
+		return $client;
+	}
+
+	private static function assertOnlySecured(Page $page, string $message): void {
+		clearstatcache();
+		self::assertDirectoryExists(self::securePath($page), $message);
+		self::assertDirectoryDoesNotExist(self::publicPath($page), $message);
 	}
 
 	private static function publicPath(Page $page): string {
