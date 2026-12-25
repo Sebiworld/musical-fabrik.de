@@ -1085,6 +1085,93 @@ final class Fixtures {
 		self::deleteByPrefix(self::SECRET_PREFIX);
 	}
 
+	public const SECRET_ROLE_PREFIX = 'test-fixture-access-secret-';
+	public const SECRET_NESTED_TITLE = 'Test Fixture Secret Nested Project';
+
+	/**
+	 * Roles of the projects of createSecretPagesTree(), as project roles are
+	 * set up: per state a role with the project in its field "project", shown
+	 * in the API, that grants "page-view", a permission of its own and a
+	 * permission that all three roles grant. Titles of roles and permissions
+	 * contain the title of the project. Keys: "role_<state>",
+	 * "permission_<state>", "permission_shared". Also:
+	 * - "role_unlisted": role without project, not shown in the API
+	 *   (api_visible off), that grants "permission_unlisted" (shown)
+	 * - "permission_loose": permission that no role grants
+	 * - with $nested: "nested", a published project below the project
+	 *   "not_released" (title SECRET_NESTED_TITLE), with "role_nested" and
+	 *   "permission_nested" like the roles of the states
+	 * Remove them again with deleteSecretProjectRoles(), before the projects.
+	 *
+	 * @param array<string, Page> $tree result of createSecretPagesTree()
+	 * @return array<string, Page>
+	 */
+	public static function createSecretProjectRoles(array $tree, bool $nested = false): array {
+		self::deleteSecretProjectRoles();
+
+		$permissions = wire('permissions');
+		$roles = wire('roles');
+		$newPermission = function (string $name, string $title) use ($permissions): Page {
+			$permission = $permissions->add(self::SECRET_ROLE_PREFIX . 'permission-' . $name);
+			$permission->of(false);
+			$permission->title = $title;
+			$permission->api_visible = 1;
+			$permissions->save($permission);
+
+			return $permission;
+		};
+
+		$r = ['permission_shared' => $newPermission('shared', 'Test Fixture Shared Permission')];
+		$projects = array_intersect_key($tree, self::SECRET_PROJECT_TITLES);
+		if ($nested) {
+			$r['nested'] = self::newPage('project', $tree['not_released'], self::SECRET_PREFIX . 'nested-project', self::SECRET_NESTED_TITLE);
+			$projects['nested'] = $r['nested'];
+		}
+		foreach ($projects as $state => $project) {
+			$name = str_replace('_', '-', $state);
+			$r['permission_' . $state] = $newPermission($name, 'Members of ' . $project->title);
+
+			$role = $roles->add(self::SECRET_ROLE_PREFIX . 'role-' . $name);
+			$role->of(false);
+			$role->title = 'Cast of ' . $project->title;
+			$role->short_description = 'Takes part in ' . $project->title;
+			$role->api_visible = 1;
+			$role->project = $project;
+			$role->addPermission('page-view');
+			$role->addPermission($r['permission_' . $state]);
+			$role->addPermission($r['permission_shared']);
+			$roles->save($role);
+			$r['role_' . $state] = $roles->get('id=' . $role->id);
+		}
+
+		$r['permission_unlisted'] = $newPermission('unlisted', 'Test Fixture Unlisted Permission');
+		$role = $roles->add(self::SECRET_ROLE_PREFIX . 'role-unlisted');
+		$role->of(false);
+		$role->title = 'Test Fixture Unlisted Role';
+		$role->api_visible = 0;
+		$role->addPermission('page-view');
+		$role->addPermission($r['permission_unlisted']);
+		$roles->save($role);
+		$r['role_unlisted'] = $roles->get('id=' . $role->id);
+		$r['permission_loose'] = $newPermission('loose', 'Test Fixture Loose Permission');
+
+		return $r;
+	}
+
+	/**
+	 * Removes the roles and permissions of createSecretProjectRoles(), also
+	 * leftovers of an aborted earlier run. Accounts that hold the roles must
+	 * be removed first.
+	 */
+	public static function deleteSecretProjectRoles(): void {
+		foreach (['roles', 'permissions'] as $type) {
+			$items = wire($type);
+			foreach ($items->find('name^=' . self::SECRET_ROLE_PREFIX . ', include=all') as $item) {
+				$items->delete($item);
+			}
+		}
+	}
+
 	public const UNPUB_REFS_PREFIX = 'test-fixture-unpub-refs-';
 	public const FORMS_CLEANUP_PREFIX = 'test-fixture-forms-cleanup-';
 

@@ -71,10 +71,12 @@ $wire->addHookAfter('InputfieldPage::getSelectablePages', function ($event) {
 // Secret pages in the admin: users who may not see them (SecretPages) find
 // them nowhere and cannot change them.
 
-// Page reference fields offer only pages the user may see. A page that is
-// stored already stays in the list (labelled by the placeholder below), or
-// ProcessWire would drop it from the field on the next save. Priority 200:
-// after the hooks above, which look for pages without release time checks.
+// Page reference fields offer only pages the user may see, and no role of a
+// secret project (the roles of a user, the role filter of the Lister). A page
+// that is stored already stays in the list (labelled by the placeholder
+// below), or ProcessWire would drop it from the field on the next save (or,
+// for roles, restore it with a message that names it). Priority 200: after
+// the hooks above, which look for pages without release time checks.
 $wire->addHookAfter('InputfieldPage::getSelectablePages', function (HookEvent $event) use ($secretPages) {
 	$selectable = $event->return;
 	if (!($selectable instanceof PageArray) || $secretPages->maySee()) {
@@ -82,7 +84,7 @@ $wire->addHookAfter('InputfieldPage::getSelectablePages', function (HookEvent $e
 	}
 
 	foreach ($selectable as $page) {
-		if ($secretPages->hidesFrom($page)) {
+		if ($secretPages->hidesNameFrom($page)) {
 			$selectable->remove($page);
 		}
 	}
@@ -92,18 +94,19 @@ $wire->addHookAfter('InputfieldPage::getSelectablePages', function (HookEvent $e
 		$stored = $stored->id ? [$stored] : [];
 	}
 	foreach (is_iterable($stored) ? $stored : [] as $page) {
-		if ($page instanceof Page && $page->id && !$selectable->has($page) && $secretPages->hidesFrom($page)) {
+		if ($page instanceof Page && $page->id && !$selectable->has($page) && $secretPages->hidesNameFrom($page)) {
 			$selectable->add($page);
 		}
 	}
 	$event->return = $selectable;
 }, ['priority' => 200]);
 
-// A stored reference to a secret page shows a placeholder instead of its
-// title (select, checkboxes, radios, asm select).
+// A stored reference to a secret page or to a role of a secret project shows
+// a placeholder instead of its title or name (select, checkboxes, radios, asm
+// select).
 $wire->addHookAfter('InputfieldPage::renderPageLabel', function (HookEvent $event) use ($secretPages) {
 	$page = $event->arguments(0);
-	if ($page instanceof Page && $secretPages->hidesFrom($page)) {
+	if ($page instanceof Page && $secretPages->hidesNameFrom($page)) {
 		$event->return = $secretPages->getPlaceholderLabel();
 	}
 });
@@ -120,7 +123,7 @@ $wire->addHookBefore('InputfieldPage::renderValue', function (HookEvent $event) 
 	$labelField = $inputfield->labelFieldName && $inputfield->labelFieldName !== '.' ? $inputfield->labelFieldName : 'title';
 	$sanitizer = $event->wire('sanitizer');
 	$label = function (Page $page) use ($secretPages, $labelFormat, $labelField, $sanitizer): string {
-		if ($secretPages->hidesFrom($page)) {
+		if ($secretPages->hidesNameFrom($page)) {
 			return $sanitizer->entities($secretPages->getPlaceholderLabel());
 		}
 		$of = $page->of();
@@ -165,6 +168,100 @@ $wire->addHookAfter('FieldtypePage::formatValue', function (HookEvent $event) us
 		}
 	} finally {
 		$running = false;
+	}
+});
+
+// Lister columns (also of system fields such as the roles of users) print
+// stored page references through markupValue: without pages the user may
+// not see, nor roles of secret projects. A column with a delimiter (the
+// roles of users: ", ") renders each page on its own: while Lister renders
+// its results, a hidden page becomes a marker, which is removed afterwards
+// together with its delimiter.
+$listerRendering = 0;
+$wire->addHookBefore('ProcessPageLister::renderResults', function () use (&$listerRendering) {
+	$listerRendering++;
+});
+$wire->addHookAfter('ProcessPageLister::renderResults', function (HookEvent $event) use (&$listerRendering, $secretPages) {
+	$listerRendering = max(0, $listerRendering - 1);
+	if (is_string($event->return)) {
+		$delimiters = $event->object->delimiters;
+		$event->return = $secretPages->removeListerMarkers($event->return, [...(is_array($delimiters) ? $delimiters : []), '<br />']);
+	}
+});
+$wire->addHookBefore('FieldtypePage::markupValue', function (HookEvent $event) use ($secretPages, &$listerRendering) {
+	$page = $event->arguments(0);
+	$field = $event->arguments(1);
+	if ($secretPages->maySee() || !($page instanceof Page) || !($field instanceof Field)) {
+		return;
+	}
+	$value = $event->arguments(2) ?? $page->getFormatted($field->name);
+	$visible = $secretPages->withoutHiddenPages($value);
+	if ($visible !== $value) {
+		if ($value instanceof Page && $listerRendering > 0) {
+			$event->replace = true;
+			$event->return = SecretPages::LISTER_MARKER;
+
+			return;
+		}
+		$value = $visible instanceof Page || $visible instanceof PageArray ? $visible : $event->object->getBlankValue($page, $field);
+	}
+	$event->arguments(2, $value);
+});
+
+// The user management names roles where no field is involved: the user list
+// without Lister (names and titles of the roles of each user), the "Users"
+// navigation (one entry per role) and messages of ProcessUser on a save (a
+// role that may not be added or removed). Accounts that may not see secret pages get no
+// name or title of a role of a secret project there. What they may assign
+// stays as it is.
+$wire->addHookAfter('ProcessUser::executeList', function (HookEvent $event) use ($secretPages) {
+	if (is_string($event->return)) {
+		$event->return = $secretPages->maskSecretRolesInUserList($event->return);
+	}
+});
+$wire->addHookAfter('ProcessUser::executeNavJSON', function (HookEvent $event) use ($secretPages) {
+	$out = $event->return;
+	if ($secretPages->maySee() || (!is_array($out) && !is_string($out))) {
+		return;
+	}
+	$secretUrls = array_map(fn (int $id) => '?roles=' . $id, $secretPages->getSecretRoleIds());
+	$data = is_array($out) ? $out : json_decode($out, true);
+	if (!$secretUrls || !is_array($data) || !isset($data['list']) || !is_array($data['list'])) {
+		return;
+	}
+	$data['list'] = array_values(array_filter(
+		$data['list'],
+		fn ($item) => !is_array($item) || !in_array($item['url'] ?? '', $secretUrls, true)
+	));
+	$event->return = is_array($out) ? $data : json_encode($data);
+});
+$wire->addHookAfter('Pages::save', function (HookEvent $event) use ($secretPages) {
+	if (!($event->arguments(0) instanceof User) || $secretPages->maySee()) {
+		return;
+	}
+	foreach ($event->wire('notices') as $notice) {
+		if ($notice instanceof Notice && $notice->class === 'ProcessUser' && is_string($notice->text)) {
+			$notice->text = $secretPages->maskSecretRoleInUserMessage($notice->text);
+		}
+	}
+});
+
+// The page editor lists the roles that may access the page ("Who can access
+// this page?"), taken from the access settings of the template. Users who may
+// not see secret pages get this table without the roles of secret projects.
+// Only the rows of the table change, right before it is rendered:
+// Page::getAccessRoles() and the template decide the access of everybody and
+// stay as they are.
+$buildingAccessTable = 0;
+$wire->addHookBefore('ProcessPageEdit::buildFormRoles', function () use (&$buildingAccessTable) {
+	$buildingAccessTable++;
+});
+$wire->addHookAfter('ProcessPageEdit::buildFormRoles', function () use (&$buildingAccessTable) {
+	$buildingAccessTable = max(0, $buildingAccessTable - 1);
+});
+$wire->addHookBefore('MarkupAdminDataTable::render', function (HookEvent $event) use (&$buildingAccessTable, $secretPages) {
+	if ($buildingAccessTable > 0) {
+		$secretPages->removeSecretRoleRows($event->object);
 	}
 });
 
@@ -241,6 +338,39 @@ $wire->addHookAfter('InputfieldPageListSelectMultiple::render', function (HookEv
 		);
 	}
 	$event->return = $out;
+});
+
+// The choice of permissions (field type of the module PageAccessPermissions)
+// names every permission, also those that only roles of secret projects grant
+// (their names carry the project) and those that no role grants (nothing ties
+// them to a project). Users who may not see secret pages do not get them as
+// options. A permission that the page stores already stays chosen with the
+// placeholder label, so saving the page keeps it.
+$wire->addHookAfter('Field::getInputfield', function (HookEvent $event) use ($secretPages) {
+	$field = $event->object;
+	$inputfield = $event->return;
+	if (!($inputfield instanceof InputfieldSelect) || !($field->type instanceof FieldtypePageAccessPermissions) || $secretPages->maySee()) {
+		return;
+	}
+	$hidden = array_unique(array_merge($secretPages->getSecretPermissionIds(), $secretPages->getUnassignedPermissionIds()));
+	if (!$hidden) {
+		return;
+	}
+
+	$stored = [];
+	$page = $event->arguments(0);
+	if ($page instanceof Page && $page->template && $page->template->hasField($field)) {
+		foreach ((array) $page->getUnformatted($field->name) as $item) {
+			$stored[] = $item instanceof Page ? (int) $item->id : (int) $item;
+		}
+	}
+	foreach ($hidden as $id) {
+		if (in_array($id, $stored, true)) {
+			$inputfield->optionLabel($id, $secretPages->getPlaceholderLabel());
+		} else {
+			$inputfield->removeOption($id);
+		}
+	}
 });
 
 // Searches in the admin (quick search, Lister, autocomplete and link dialog,
@@ -324,7 +454,8 @@ $wire->addHookAfter('Page::isPublic', function (HookEvent $event) use ($secretPa
 // ProcessWire moves a directory only when the files of that page are used. A
 // change of a project moves the directories of all its pages at once, and
 // forgets the known secret projects.
-// Pages with tags decide which tags are secret.
+// Pages with tags decide which tags are secret, roles (field "project") which
+// roles are secret.
 $wire->addHookAfter('Pages::saved', function (HookEvent $event) use ($secretPages) {
 	$page = $event->arguments(0);
 	if (!($page instanceof Page) || !$page->template) {
@@ -333,14 +464,14 @@ $wire->addHookAfter('Pages::saved', function (HookEvent $event) use ($secretPage
 	if ($page->template->name === SecretPages::PROJECT_TEMPLATE) {
 		$secretPages->clearCache();
 		$secretPages->syncFileDirectories($page);
-	} elseif ($page->template->hasField(SecretPages::TAGS_FIELD)) {
+	} elseif ($page->template->hasField(SecretPages::TAGS_FIELD) || $page instanceof Role) {
 		$secretPages->clearCache();
 	}
 });
 $wire->addHookAfter('Pages::deleted', function (HookEvent $event) use ($secretPages) {
 	$page = $event->arguments(0);
 	if ($page instanceof Page && $page->template
-		&& ($page->template->name === SecretPages::PROJECT_TEMPLATE || $page->template->hasField(SecretPages::TAGS_FIELD))) {
+		&& ($page->template->name === SecretPages::PROJECT_TEMPLATE || $page->template->hasField(SecretPages::TAGS_FIELD) || $page instanceof Role)) {
 		$secretPages->clearCache();
 	}
 });

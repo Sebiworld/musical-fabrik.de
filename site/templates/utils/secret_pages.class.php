@@ -14,6 +14,11 @@ namespace ProcessWire;
  * A tag is secret while pages below secret projects use it and no other page
  * does.
  *
+ * Roles of a secret project (field "project") are secret as well, and so are
+ * permissions that only such roles grant: their names and titles usually
+ * carry the project. Such roles stay pages of the admin tree: only their names
+ * and titles are hidden (hidesNameFrom()), assignments stay as they are.
+ *
  * Only superusers and roles with "page-view-not-released" may see secret
  * pages. The hooks in site/ready.php use this class as the one place that
  * decides what is secret. It is available as the API variable
@@ -25,6 +30,7 @@ class SecretPages extends Wire {
 	const TAGS_FIELD = 'tags';
 	const LOG_NAME = 'secret-pages';
 	const PERMISSION = 'page-view-not-released';
+	const ROLE_PROJECT_FIELD = 'project';
 
 	/**
 	 * Marks the condition that restrictFindWhere() adds to the access check of
@@ -40,6 +46,15 @@ class SecretPages extends Wire {
 
 	/** @var int[]|null ids of the secret tags, null when not known yet */
 	protected $secretTagIds = null;
+
+	/** @var int[]|null ids of the roles of secret projects, null when not known yet */
+	protected $secretRoleIds = null;
+
+	/**
+	 * Marks a page that Lister leaves out of a column with a delimiter, until
+	 * removeListerMarkers() takes it out together with its delimiter.
+	 */
+	const LISTER_MARKER = "\x1Fhidden-page\x1F";
 
 	/**
 	 * Whether the user may see secret pages: superusers and roles with
@@ -110,6 +125,23 @@ class SecretPages extends Wire {
 	}
 
 	/**
+	 * Whether the user may not see the name or title of the page: a secret
+	 * page, or a role of a secret project (isSecretRole()). Roles belong to the
+	 * admin tree and are no secret pages, so this changes nothing about what
+	 * the user may do with them, only what the admin shows.
+	 * @param Page $page
+	 * @param User|null $user default: the current user
+	 * @return bool
+	 */
+	public function hidesNameFrom(Page $page, ?User $user = null): bool {
+		if ($this->maySee($user)) {
+			return false;
+		}
+
+		return $page instanceof Role ? $this->isSecretRole($page) : $this->isSecret($page);
+	}
+
+	/**
 	 * Ids of all secret projects (also in the trash). Kept until a project is
 	 * saved or deleted (clearCache()) or the next release time is reached.
 	 * @return int[]
@@ -136,6 +168,7 @@ class SecretPages extends Wire {
 		$this->secretProjectIds = $ids;
 		$this->secretProjectIdsValidUntil = $validUntil;
 		$this->secretTagIds = null;
+		$this->secretRoleIds = null;
 
 		return $ids;
 	}
@@ -177,18 +210,285 @@ class SecretPages extends Wire {
 	}
 
 	/**
-	 * Forgets the ids of the secret projects (after a project changed).
+	 * Project stored in the field "project" of a role, whatever its status: the
+	 * loaded value of the field leaves out unpublished pages.
+	 * @param Page $role
+	 * @return Page|null null when the role stores no existing project
+	 */
+	public function getRoleProject(Page $role): ?Page {
+		$projectId = $this->getRoleProjectIds([(int) $role->id])[(int) $role->id] ?? 0;
+		if (!$projectId) {
+			return null;
+		}
+		$project = $this->wire()->pages->get('id=' . $projectId . ', include=all');
+
+		return $project->id ? $project : null;
+	}
+
+	/**
+	 * Whether the role belongs to a secret project (field "project"). Such
+	 * roles, and permissions that only they grant, usually carry the title or
+	 * name of the project.
+	 * @param Page $role
+	 * @return bool
+	 */
+	public function isSecretRole(Page $role): bool {
+		return in_array((int) $role->id, $this->getSecretRoleIds(), true);
+	}
+
+	/**
+	 * Ids of the roles of secret projects (isSecretRole()). Kept like
+	 * getSecretProjectIds(), and until a role is saved or deleted.
+	 * @return int[]
+	 */
+	public function getSecretRoleIds(): array {
+		$this->getSecretProjectIds();
+		if ($this->secretRoleIds !== null) {
+			return $this->secretRoleIds;
+		}
+
+		$ids = [];
+		foreach ($this->getRoleProjectIds() as $roleId => $projectId) {
+			$project = $this->wire()->pages->get('id=' . $projectId . ', include=all');
+			if ($project->id && $this->isSecret($project)) {
+				$ids[] = $roleId;
+			}
+		}
+		sort($ids);
+		$this->secretRoleIds = $ids;
+
+		return $ids;
+	}
+
+	/**
+	 * Replaces the roles of secret projects in the role column of the user list
+	 * of ProcessUser without Lister with the placeholder label, for users who
+	 * may not see them. Each role is a line of its table cell: "title
+	 * <span class="detail">(name)</span>", or only its name (when the first
+	 * role has no title). Only such a whole
+	 * line is replaced, so a name or title that is a common word stays
+	 * everywhere else, whatever the language of the title.
+	 * @param string $html output of ProcessUser::executeList()
+	 * @return string
+	 */
+	public function maskSecretRolesInUserList(string $html): string {
+		if ($html === '' || $this->maySee()) {
+			return $html;
+		}
+
+		$placeholder = htmlspecialchars($this->getPlaceholderLabel(), ENT_QUOTES, 'UTF-8');
+		foreach ($this->getSecretRoleNames() as $name) {
+			$encoded = preg_quote(htmlentities($name, ENT_QUOTES, 'UTF-8'), '#');
+			$masked = preg_replace(
+				[
+					'#(<td>|\n)[^<\n]*<span class="detail">\(' . $encoded . '\)</span>#u',
+					'#(<td>|\n)' . $encoded . '(?=\r?\n|</td>)#u',
+				],
+				'${1}' . $placeholder,
+				$html
+			);
+			if ($masked !== null) {
+				$html = $masked;
+			}
+		}
+
+		return $html;
+	}
+
+	/**
+	 * Replaces the name of a role of a secret project in a message of
+	 * ProcessUser on a save (a role that may not be added or removed) with the
+	 * placeholder label, for users who may not see it. Only these messages,
+	 * compared as a whole, are changed: any other message stays as it is, even
+	 * if it contains the name of such a role as a word.
+	 * @param string $text
+	 * @return string
+	 */
+	public function maskSecretRoleInUserMessage(string $text): string {
+		if ($text === '' || $this->maySee()) {
+			return $text;
+		}
+
+		$process = $this->wire()->modules->getModule('ProcessUser', ['noInit' => true, 'noPermissionCheck' => true]);
+		$formats = ['Role %s may not be added', 'Role %s may not be removed'];
+		if ($process instanceof Wire) {
+			$formats[] = $process->_('You are not allowed to remove role: %s');
+			$formats[] = $process->_('You are not allowed to add role: %s');
+		}
+		foreach ($this->getSecretRoleNames() as $name) {
+			foreach ($formats as $format) {
+				if ($text === sprintf($format, $name)) {
+					return sprintf($format, $this->getPlaceholderLabel());
+				}
+			}
+		}
+
+		return $text;
+	}
+
+	/**
+	 * Removes the pages that Lister marked as hidden from its output, together
+	 * with one of the delimiters next to them.
+	 * @param string $html
+	 * @param string[] $delimiters delimiters of the Lister columns
+	 * @return string
+	 */
+	public function removeListerMarkers(string $html, array $delimiters): string {
+		if (strpos($html, self::LISTER_MARKER) === false) {
+			return $html;
+		}
+		foreach (array_unique(array_filter(array_map('strval', $delimiters), 'strlen')) as $delimiter) {
+			$html = str_replace([self::LISTER_MARKER . $delimiter, $delimiter . self::LISTER_MARKER], '', $html);
+		}
+
+		return str_replace(self::LISTER_MARKER, '', $html);
+	}
+
+	/**
+	 * Removes the rows of roles of secret projects from the table "Who can
+	 * access this page?" of the page editor before it is rendered, for users
+	 * who may not see them. The first cell of each row is the name of a role.
+	 * Only whole rows are removed, by comparing this cell as a whole, so names
+	 * that are common words stay everywhere else (role "edit", permission
+	 * "edit").
+	 * @param MarkupAdminDataTable $table
+	 */
+	public function removeSecretRoleRows(MarkupAdminDataTable $table): void {
+		if ($this->maySee()) {
+			return;
+		}
+		$names = $this->getSecretRoleNames();
+		if (!$names) {
+			return;
+		}
+
+		// The rows can be read, but the table has no method to remove one. The
+		// keys stay: classes and attributes of rows refer to them.
+		$property = new \ReflectionProperty(MarkupAdminDataTable::class, 'rows');
+		$property->setAccessible(true);
+		$property->setValue($table, array_filter(
+			$property->getValue($table),
+			fn ($row) => !is_array($row) || !in_array(reset($row), $names, true)
+		));
+	}
+
+	/**
+	 * Names of the roles of secret projects, longest first.
+	 * @return string[]
+	 */
+	protected function getSecretRoleNames(): array {
+		$names = [];
+		foreach ($this->getSecretRoleIds() as $id) {
+			$role = $this->wire()->roles->get($id);
+			if ($role->id && strlen((string) $role->name)) {
+				$names[] = (string) $role->name;
+			}
+		}
+		usort($names, fn (string $a, string $b) => strlen($b) <=> strlen($a));
+
+		return $names;
+	}
+
+	/**
+	 * Ids of the permissions that roles of secret projects grant and no other
+	 * role does. A permission that no role grants is not secret: nothing ties
+	 * it to a project.
+	 * @return int[]
+	 */
+	public function getSecretPermissionIds(): array {
+		$secretRoles = array_fill_keys($this->getSecretRoleIds(), true);
+		$field = $this->wire()->fields->get('permissions');
+		$roleTemplate = $this->wire()->roles->getTemplate();
+		if (!$secretRoles || !$field || !$roleTemplate) {
+			return [];
+		}
+
+		$table = $this->wire()->database->escapeTable($field->getTable());
+		$query = $this->wire()->database->query("SELECT f.pages_id, f.data FROM `$table` f JOIN pages roles ON roles.id=f.pages_id"
+			. ' WHERE roles.templates_id=' . (int) $roleTemplate->id);
+		$secret = [];
+		$other = [];
+		foreach ($query->fetchAll(\PDO::FETCH_NUM) as [$roleId, $permissionId]) {
+			if (isset($secretRoles[(int) $roleId])) {
+				$secret[(int) $permissionId] = true;
+			} else {
+				$other[(int) $permissionId] = true;
+			}
+		}
+		$ids = array_keys(array_diff_key($secret, $other));
+		sort($ids);
+
+		return $ids;
+	}
+
+	/**
+	 * Ids of the permissions that no role grants. Nothing ties them to a
+	 * project, so their names may still carry one.
+	 * @return int[]
+	 */
+	public function getUnassignedPermissionIds(): array {
+		$field = $this->wire()->fields->get('permissions');
+		$roleTemplate = $this->wire()->roles->getTemplate();
+		$permissionTemplate = $this->wire()->permissions->getTemplate();
+		if (!$field || !$roleTemplate || !$permissionTemplate) {
+			return [];
+		}
+
+		$table = $this->wire()->database->escapeTable($field->getTable());
+		$sql = 'SELECT permissions.id FROM pages permissions WHERE permissions.templates_id=' . (int) $permissionTemplate->id
+			. " AND permissions.id NOT IN (SELECT f.data FROM `$table` f JOIN pages roles ON roles.id=f.pages_id"
+			. ' WHERE roles.templates_id=' . (int) $roleTemplate->id . ') ORDER BY permissions.id';
+
+		return array_map('intval', $this->wire()->database->query($sql)->fetchAll(\PDO::FETCH_COLUMN));
+	}
+
+	/**
+	 * Projects stored in the field "project" of roles, by role id. Only
+	 * references to existing pages.
+	 * @param int[]|null $roleIds default: all roles
+	 * @return array<int, int>
+	 */
+	protected function getRoleProjectIds(?array $roleIds = null): array {
+		$field = $this->wire()->fields->get(self::ROLE_PROJECT_FIELD);
+		$roleTemplate = $this->wire()->roles->getTemplate();
+		if (!$field || !$roleTemplate || !$roleTemplate->hasField($field)) {
+			return [];
+		}
+
+		$table = $this->wire()->database->escapeTable($field->getTable());
+		$sql = "SELECT f.pages_id, f.data FROM `$table` f JOIN pages roles ON roles.id=f.pages_id JOIN pages projects ON projects.id=f.data"
+			. ' WHERE roles.templates_id=' . (int) $roleTemplate->id;
+		if ($roleIds !== null) {
+			$roleIds = array_filter(array_map('intval', $roleIds));
+			if (!$roleIds) {
+				return [];
+			}
+			$sql .= ' AND f.pages_id IN (' . implode(',', $roleIds) . ')';
+		}
+
+		$ids = [];
+		foreach ($this->wire()->database->query($sql)->fetchAll(\PDO::FETCH_NUM) as [$roleId, $projectId]) {
+			$ids[(int) $roleId] = (int) $projectId;
+		}
+
+		return $ids;
+	}
+
+	/**
+	 * Forgets the ids of the secret projects, tags and roles (after a project,
+	 * a page with tags or a role changed).
 	 */
 	public function clearCache(): void {
 		$this->secretProjectIds = null;
 		$this->secretProjectIdsValidUntil = 0;
 		$this->secretTagIds = null;
+		$this->secretRoleIds = null;
 	}
 
 	/**
-	 * Removes the pages that the current user may not see from a value of a
-	 * page reference field. Returns the value itself when nothing is removed,
-	 * else a copy (Page: null).
+	 * Removes the pages that the current user may not see (hidesNameFrom())
+	 * from a value of a page reference field. Returns the value itself when
+	 * nothing is removed, else a copy (Page: null).
 	 * @param Page|PageArray|mixed $value
 	 * @return Page|PageArray|mixed|null
 	 */
@@ -197,7 +497,7 @@ class SecretPages extends Wire {
 			return $value;
 		}
 		if ($value instanceof Page) {
-			return $value->id && $this->hidesFrom($value) ? null : $value;
+			return $value->id && $this->hidesNameFrom($value) ? null : $value;
 		}
 		if (!($value instanceof PageArray)) {
 			return $value;
@@ -205,7 +505,7 @@ class SecretPages extends Wire {
 
 		$hidden = [];
 		foreach ($value as $page) {
-			if ($page instanceof Page && $page->id && $this->hidesFrom($page)) {
+			if ($page instanceof Page && $page->id && $this->hidesNameFrom($page)) {
 				$hidden[] = $page;
 			}
 		}
