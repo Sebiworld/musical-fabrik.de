@@ -108,6 +108,23 @@ final class FormSubmissionGuardTest extends TestCase {
 		self::assertFalse((new FormSubmissionGuard(self::OTHER_FORM, '203.0.113.7', 1, 600))->isLimitReached($now), 'Another form');
 	}
 
+	public function testClearRemovesOnlyTheCounterOfThisClientAndForm(): void {
+		$now = time();
+		$guard = new FormSubmissionGuard(self::FORM, '203.0.113.7', 1);
+		$otherClient = new FormSubmissionGuard(self::FORM, '203.0.113.8', 1);
+		$otherForm = new FormSubmissionGuard(self::OTHER_FORM, '203.0.113.7', 1);
+		foreach ([$guard, $otherClient, $otherForm] as $counter) {
+			$counter->recordSubmission($now);
+			self::assertTrue($counter->isLimitReached($now));
+		}
+
+		$guard->clear();
+
+		self::assertFalse($guard->isLimitReached($now));
+		self::assertTrue($otherClient->isLimitReached($now), 'Another client');
+		self::assertTrue($otherForm->isLimitReached($now), 'Another form');
+	}
+
 	public function testIpv6ClientsOfOneNetworkShareTheLimit(): void {
 		$now = 1_900_000_000;
 		(new FormSubmissionGuard(self::FORM, '2a01:4f8:1:2::1', 1, 600))->recordSubmission($now);

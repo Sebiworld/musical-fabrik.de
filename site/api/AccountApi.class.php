@@ -18,12 +18,16 @@ require_once __DIR__ . '/GeneralApi.class.php';
  * - Spam protection: requests per client and route are limited (429 `too_many_requests`), mails per address as
  *   well, separately for password resets, security notices and all other mails (further requests are answered alike,
  *   without mail), and a filled honeypot input (`website`) is answered like success without doing anything.
+ *   A saved password clears the counter of the password resets of the account (hook in MfAuth), so nobody who knew the
+ *   old password can keep the owner from getting a new link. Mails about a completed change (address changed, account
+ *   deleted) are not counted, so filled counters cannot hold them back.
  * - Responses contain only data of the own account.
  *
  * Account management (managementRoutes(), always available):
  * - Without login: password forgotten (`password-forgot`), new password with the link of that mail (`password-reset`),
- *   confirmation of a new e-mail address (`email-change/confirm`). Password forgotten answers alike for addresses,
- *   user names, unknown logins and admin accounts; only active accounts without admin access get a link.
+ *   confirmation of a new e-mail address (`email-change/confirm`), which the previous address is told by mail.
+ *   Password forgotten answers alike for addresses, user names, unknown logins and admin accounts; only active
+ *   accounts without admin access get a link.
  * - With login (401 `user_not_logged_in` without): `profile`, `email-change`, `password-change`, `logout-all`,
  *   `delete`. Accounts with admin access (MfAuth::isAdminAccount()) change their address and password and are deleted
  *   in the admin only: 403 `account_managed_in_admin`, checked before the password.
@@ -80,6 +84,9 @@ class AccountApi {
 	const PASSWORD_RESET_PATH = '/passwort-zuruecksetzen';
 
 	const EMAIL_CONFIRM_PATH = '/konto/email-bestaetigen';
+
+	/** Page with the contact form; account mails link to it while it is public. */
+	const CONTACT_PAGE_PATH = '/kontakt/';
 
 	/** Earliest birthdate of a profile: 1900-01-01 00:00 UTC. */
 	const BIRTHDATE_MIN = -2208988800;
@@ -485,6 +492,9 @@ class AccountApi {
 	 * The address is checked and saved under its lock (MfAuth::lockEmail()), so of two confirmations (or a
 	 * registration) for the same address only one gets it. Without the lock the link is not used up and the answer is
 	 * 400 `token_invalid` as well.
+	 *
+	 * Afterwards the previous address gets a mail. It has no counter: every change needs a link that works once, and an
+	 * address gets this mail only when the account leaves it, so it cannot be used to flood an address.
 	 */
 	public static function confirmEmailChange($data) {
 		$token = self::tokenFromRequest($data);
@@ -501,6 +511,8 @@ class AccountApi {
 				self::invalidToken();
 			}
 
+			// The stored address, not the one of an account object that is already loaded.
+			$previousEmail = trim((string) wire('pages')->getFresh((int) $user->id)->getUnformatted('email'));
 			try {
 				self::saveAccountFields($user, ['email' => $email]);
 			} catch (WireException $e) {
@@ -512,6 +524,15 @@ class AccountApi {
 			MfAuth::unlockEmail($email);
 		}
 		wire('log')->save(MfAuth::logName, 'E-mail address of account ' . $user->id . ' changed with a link.');
+
+		if ($previousEmail !== '') {
+			try {
+				MfAuth::afterResponse(fn () => self::sendEmailChangeDoneMail($user, $previousEmail));
+			} catch (\Throwable $e) {
+				// Without PHP-FPM the mail is sent at once. The address is changed, whatever happens to the mail.
+				wire('log')->save(MfAuth::logName, 'Account mail failed: email-change-done (' . get_class($e) . ')');
+			}
+		}
 
 		return ['success' => true];
 	}
@@ -921,7 +942,7 @@ class AccountApi {
 	 * (ADDRESS_QUOTA_*) within the window.
 	 */
 	protected static function takeAddressQuota(string $email, int $purpose = self::ADDRESS_QUOTA_OTHER): bool {
-		$guard = new FormSubmissionGuard($purpose, MfAuth::normalizeEmail($email), self::ADDRESS_LIMIT, self::THROTTLE_WINDOW, self::ADDRESS_PREFIX);
+		$guard = self::addressGuard($email, $purpose);
 		// Check and count under a lock, so parallel requests for one address cannot all pass the check. Without the
 		// lock no mail is sent.
 		if (!$guard->lock()) {
@@ -937,6 +958,18 @@ class AccountApi {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Clears the counter of the password reset mails for an address, so the next request sends a link again. MfAuth
+	 * calls it after the password of an account was saved. The other counters of the address stay.
+	 */
+	public static function clearPasswordResetQuota(string $email): void {
+		self::addressGuard($email, self::ADDRESS_QUOTA_PASSWORD_RESET)->clear();
+	}
+
+	protected static function addressGuard(string $email, int $purpose): FormSubmissionGuard {
+		return new FormSubmissionGuard($purpose, MfAuth::normalizeEmail($email), self::ADDRESS_LIMIT, self::THROTTLE_WINDOW, self::ADDRESS_PREFIX);
 	}
 
 	protected static function accepted(): array {
@@ -1170,6 +1203,46 @@ class AccountApi {
 			self::plainMail([$greeting, $intro, $warning, $link]),
 			self::htmlMail([$greeting, $intro, $warning], $link, [])
 		);
+	}
+
+	/**
+	 * Mail to the previous address after a change. It does not contain the new address and does not offer a new
+	 * password: this address no longer belongs to the account, so it would not get a link.
+	 */
+	protected static function sendEmailChangeDoneMail(User $user, string $email): void {
+		$base = self::mailBaseUrl('email-change-done');
+		if ($base === null) {
+			return;
+		}
+		$link = self::contactUrl($base);
+		$site = self::siteName($base);
+
+		$subject = sprintf(__('Die E-Mail-Adresse deines Kontos bei %s wurde geändert'), $site);
+		$greeting = self::greeting(self::storedFirstName($user));
+		$intro = sprintf(__('für dein Konto bei %s gilt jetzt eine neue E-Mail-Adresse. An deine bisherige Adresse schicken wir dir deshalb keine Mails zu deinem Konto mehr.'), $site);
+		$warning = $link !== null
+			? __('Warst du das nicht? Dann melde dich bitte gleich über unsere Kontaktseite bei uns:')
+			: __('Warst du das nicht? Dann melde dich bitte gleich bei uns.');
+
+		MfAuth::sendMail(
+			'email-change-done',
+			$email,
+			$subject,
+			self::plainMail(array_filter([$greeting, $intro, $warning, $link])),
+			self::htmlMail([$greeting, $intro, $warning], $link, [])
+		);
+	}
+
+	/**
+	 * Frontend URL of the contact page, or null if it is missing or not public.
+	 */
+	protected static function contactUrl(string $base): ?string {
+		$page = wire('pages')->get(self::CONTACT_PAGE_PATH);
+		if (!$page->id || !wire('modules')->get('Twack')->getService('PublicVisibilityService')->isPublicPage($page)) {
+			return null;
+		}
+
+		return $base . self::CONTACT_PAGE_PATH;
 	}
 
 	protected static function sendAccountDeletedMail(string $email, string $firstName): void {

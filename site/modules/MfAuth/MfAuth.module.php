@@ -14,6 +14,7 @@ namespace ProcessWire;
  *   (admin, API, scripts), and with revokeLogins(). Only the session in which a password is changed goes on.
  *   Status changes without hooks ($pages->addStatus(), saves with noHooks) are not seen; AppApi still refuses the
  *   tokens of such accounts while they are inactive.
+ * - A saved password also clears the mail counter of the password resets for the address of the account (AccountApi).
  * - Sessions end by a number per account (`mfauth_sessions`): a login stores it in the session, revokeLogins() counts it
  *   up, and init() logs out a session with another number. A missing number counts as 0, so sessions from before the
  *   table existed stay valid until the logins of their account are ended.
@@ -575,8 +576,26 @@ class MfAuth extends WireData implements Module {
 		if ($passwordChanged) {
 			$this->revokeLogins($id, 'password changed');
 			$this->keepCurrentSession($id);
+			self::clearPasswordResetQuota($page);
 		} elseif (!self::isActiveAccount($page)) {
 			$this->revokeLogins($id, 'account inactive');
+		}
+	}
+
+	/**
+	 * Lets the account get password reset mails again after its password was saved: somebody who knew the old password
+	 * may have used up the mails to its address. A failure is logged, the password is saved in any case.
+	 */
+	protected static function clearPasswordResetQuota(User $user): void {
+		try {
+			$email = trim((string) $user->getUnformatted('email'));
+			if ($email === '') {
+				return;
+			}
+			require_once wire('config')->paths->site . 'api/AccountApi.class.php';
+			AccountApi::clearPasswordResetQuota($email);
+		} catch (\Throwable $e) {
+			wire('log')->save(self::logName, 'Counter of the reset mails of account ' . (int) $user->id . ' could not be cleared (' . get_class($e) . ').');
 		}
 	}
 

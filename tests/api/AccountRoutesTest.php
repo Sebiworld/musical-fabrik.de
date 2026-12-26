@@ -240,6 +240,28 @@ final class AccountRoutesTest extends ApiTestCase {
 		self::assertSame('wrong_password', $wrong['json']['errorcode'] ?? null);
 	}
 
+	public function testAPasswordChangeMakesResetLinksPossibleAgain(): void {
+		$user = $this->newUser('pwchange-quota', 'app-user');
+		$device = $this->login($user);
+		$forgot = fn () => $this->post('account/password-forgot', ['login' => $user->email]);
+		for ($i = 0; $i < AccountApi::ADDRESS_LIMIT + 1; $i++) {
+			self::assertSame(202, $forgot()['status']);
+			// Links are made and counted after the response.
+			$this->awaitAccountTokens(MfAuth::TOKEN_PASSWORD_RESET, $user);
+		}
+		self::assertSame(AccountApi::ADDRESS_LIMIT, $this->awaitAccountTokens(MfAuth::TOKEN_PASSWORD_RESET, $user));
+
+		$wrong = $this->post('account/password-change', ['current_password' => 'wrong-password-123', 'password' => self::NEW_PASSWORD], null, $device['access']);
+		self::assertSame(403, $wrong['status'], $wrong['raw']);
+		self::assertSame(202, $forgot()['status']);
+		self::assertSame(AccountApi::ADDRESS_LIMIT, $this->awaitAccountTokens(MfAuth::TOKEN_PASSWORD_RESET, $user), 'A wrong password changes nothing.');
+
+		$changed = $this->post('account/password-change', ['current_password' => self::PASSWORD, 'password' => self::NEW_PASSWORD], null, $device['access']);
+		self::assertSame(200, $changed['status'], $changed['raw']);
+		self::assertSame(202, $forgot()['status']);
+		self::assertSame(AccountApi::ADDRESS_LIMIT + 1, $this->awaitAccountTokens(MfAuth::TOKEN_PASSWORD_RESET, $user), 'The account gets a link again.');
+	}
+
 	public function testLogoutAllEndsEveryLogin(): void {
 		$user = $this->newUser('logout-all', 'app-user');
 		$first = $this->login($user);

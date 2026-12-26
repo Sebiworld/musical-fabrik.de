@@ -28,7 +28,7 @@ use function ProcessWire\wire;
  * - Profile (name, birthdate) for every logged-in account; answers like GET auth.
  * - E-mail change with password: confirmation link to the new address (24 hours), a notice to the old one; a taken
  *   address gets the same answer and the mail "you already have an account". The new address counts only after the
- *   confirmation and only while it is still free.
+ *   confirmation and only while it is still free. After it the old address gets one mail, whatever the counters say.
  * - Password change: a new refresh token for this device, every other login ends. Logout everywhere. Deleting the
  *   account with password: references and tokens are removed, a mail confirms it.
  * - Admin accounts manage address, password and deletion in the admin (403 account_managed_in_admin, before the
@@ -38,7 +38,7 @@ use function ProcessWire\wire;
  *   logins and removes the references even if ending them in the hook fails.
  * - An address is checked and saved under its lock, in the e-mail confirmation and in the registration.
  * - Mails are limited per address and purpose: registrations and e-mail changes never use up the mails with reset
- *   links or the notices to the current address.
+ *   links or the notices to the current address. A saved password clears the counter of the reset links, and only that.
  * - A password change by another request counts at once: the old password is refused, a login that was checked with it
  *   gets no token, a link requested with it does not work, and a second change at the same time is refused.
  *
@@ -339,6 +339,7 @@ final class AccountManagementTest extends TestCase {
 	 */
 	private function fillMailQuota(string $method, User $user): void {
 		$current = wire('user');
+		$first = count($this->mails);
 		for ($i = 0; $i < AccountApi::ADDRESS_LIMIT + 2; $i++) {
 			$_SERVER['REMOTE_ADDR'] = '203.0.113.' . (60 + $i);
 			if ($method === 'requestEmailChange') {
@@ -349,8 +350,153 @@ final class AccountManagementTest extends TestCase {
 				AccountApi::$method((object) ['first_name' => 'Testperson', 'last_name' => 'Test', 'email' => $user->email, 'privacy_accepted' => true]);
 			}
 		}
-		$sent = array_filter($this->mails, fn (array $mail) => $mail['to'] === [$user->email]);
+		$sent = array_filter(array_slice($this->mails, $first), fn (array $mail) => $mail['to'] === [$user->email]);
 		$this->assertCount(AccountApi::ADDRESS_LIMIT, $sent, 'Still at most three mails of one kind.');
+	}
+
+	/**
+	 * @return array<string, array{string}>
+	 */
+	public static function passwordChanges(): array {
+		return [
+			'password change in the app' => ['changePassword'],
+			'password reset with a link' => ['passwordReset'],
+			'password saved in the admin' => ['admin save'],
+			'password saved as single field' => ['admin saveField'],
+		];
+	}
+
+	#[DataProvider('passwordChanges')]
+	public function testANewPasswordMakesResetLinksPossibleAgain(string $method): void {
+		$user = $this->newUser('forgot-again', 'app-user');
+		$token = $this->fillResetQuota($user);
+
+		$this->setNewPassword($user, $method, $token);
+		$this->mails = [];
+		AccountApi::passwordForgot((object) ['login' => $user->email]);
+
+		$this->assertSame([[$user->email]], array_column($this->mails, 'to'));
+		$newToken = $this->tokenFromMail(0, '/passwort-zuruecksetzen');
+		$this->assertSame(['success' => true], AccountApi::passwordReset((object) ['token' => $newToken, 'password' => 'another-password-123']));
+	}
+
+	#[DataProvider('passwordChanges')]
+	public function testANewPasswordClearsOnlyTheResetCounterOfItsAddress(string $method): void {
+		$user = $this->newUser('forgot-counters', 'app-user');
+		$other = $this->newUser('forgot-counters-other', 'app-user');
+		$token = $this->fillResetQuota($user);
+		$this->fillResetQuota($other);
+		foreach ([$user, $other] as $account) {
+			$this->fillMailQuota('register', $account);
+			$this->fillMailQuota('requestEmailChange', $account);
+		}
+		$before = $this->mailCounters();
+
+		$this->setNewPassword($user, $method, $token);
+
+		$after = $this->mailCounters();
+		$cleared = array_keys(array_diff_key($before, $after));
+		$this->assertCount(1, $cleared);
+		$this->assertStringStartsWith(AccountApi::ADDRESS_PREFIX . AccountApi::ADDRESS_QUOTA_PASSWORD_RESET . '-', $cleared[0]);
+		unset($before[$cleared[0]]);
+		$this->assertSame($before, $after, 'All other counters stay as they were.');
+		$this->mails = [];
+		AccountApi::passwordForgot((object) ['login' => $other->email]);
+		$this->assertSame([], $this->mails, 'The other address still gets no link.');
+	}
+
+	public function testAFailedPasswordChangeKeepsTheResetCounter(): void {
+		$user = $this->newUser('forgot-failed', 'app-user');
+		$token = $this->fillResetQuota($user);
+		$before = $this->mailCounters();
+
+		wire('users')->setCurrentUser($this->reload($user));
+		$this->assertApiError(403, 'wrong_password', $this->catchApiException(fn () => AccountApi::changePassword((object) ['current_password' => 'wrong-password-123', 'password' => self::NEW_PASSWORD])));
+		$this->assertApiError(400, 'invalid_parameters', $this->catchApiException(fn () => AccountApi::changePassword((object) ['current_password' => self::PASSWORD, 'password' => 'short'])));
+		wire('users')->setCurrentUser(wire('users')->getGuestUser());
+		$this->assertApiError(400, 'invalid_parameters', $this->catchApiException(fn () => AccountApi::passwordReset((object) ['token' => $token, 'password' => 'short'])));
+		$this->assertApiError(400, 'token_invalid', $this->catchApiException(fn () => AccountApi::passwordReset((object) ['token' => self::randomToken(), 'password' => self::NEW_PASSWORD])));
+
+		$this->assertSame($before, $this->mailCounters());
+		$this->mails = [];
+		AccountApi::passwordForgot((object) ['login' => $user->email]);
+		$this->assertSame([], $this->mails);
+	}
+
+	#[DataProvider('passwordChanges')]
+	public function testANewPasswordIsSavedEvenIfTheResetCounterCannotBeCleared(string $method): void {
+		$user = $this->newUser('forgot-clear-fails', 'app-user');
+		$token = $this->fillResetQuota($user);
+		$before = $this->mailCounters();
+		$cache = wire('cache');
+		$this->setCache(wire()->wire(new class() extends \ProcessWire\WireCache {
+			public function delete($name) {
+				if (is_string($name) && str_starts_with($name, AccountApi::ADDRESS_PREFIX)) {
+					throw new \RuntimeException('Clearing failed.');
+				}
+
+				return parent::delete($name);
+			}
+		}));
+		try {
+			$this->setNewPassword($user, $method, $token);
+		} finally {
+			$this->setCache($cache);
+		}
+
+		$this->assertTrue($this->reload($user)->pass->matches(self::NEW_PASSWORD));
+		$this->assertSame($before, $this->mailCounters());
+		$this->assertContains('Counter of the reset mails of account ' . $user->id . ' could not be cleared (RuntimeException).', $this->logLines);
+	}
+
+	/**
+	 * Requests reset links until the address of the account gets no more. Returns the token of the first one.
+	 */
+	private function fillResetQuota(User $user): string {
+		$first = count($this->mails);
+		for ($i = 0; $i < AccountApi::ADDRESS_LIMIT + 1; $i++) {
+			AccountApi::passwordForgot((object) ['login' => $user->email]);
+		}
+		$this->assertCount($first + AccountApi::ADDRESS_LIMIT, $this->mails, 'The last request sent no link.');
+		// The client may still send further requests.
+		$_SERVER['REMOTE_ADDR'] = '203.0.113.' . random_int(100, 254);
+
+		return $this->tokenFromMail($first, '/passwort-zuruecksetzen');
+	}
+
+	private function setNewPassword(User $user, string $method, string $resetToken): void {
+		$user = $this->reload($user);
+		match ($method) {
+			'changePassword' => (function () use ($user): void {
+				wire('users')->setCurrentUser($user);
+				$result = AccountApi::changePassword((object) ['current_password' => self::PASSWORD, 'password' => self::NEW_PASSWORD]);
+				wire('users')->setCurrentUser(wire('users')->getGuestUser());
+				$this->assertSame(['refresh_token', 'username'], array_keys($result));
+			})(),
+			'passwordReset' => $this->assertSame(['success' => true], AccountApi::passwordReset((object) ['token' => $resetToken, 'password' => self::NEW_PASSWORD])),
+			'admin save' => (function () use ($user): void {
+				$user->of(false);
+				$user->pass = self::NEW_PASSWORD;
+				wire('users')->save($user);
+			})(),
+			'admin saveField' => (function () use ($user): void {
+				$user->of(false);
+				$user->pass = self::NEW_PASSWORD;
+				wire('pages')->saveField($user, 'pass');
+			})(),
+		};
+	}
+
+	/**
+	 * All mail counters per address: cache name => counted times.
+	 *
+	 * @return array<string, string>
+	 */
+	private function mailCounters(): array {
+		$query = wire('database')->prepare('SELECT `name`, `data` FROM `caches` WHERE `name` LIKE :prefix ORDER BY `name`');
+		$query->execute([':prefix' => AccountApi::ADDRESS_PREFIX . '%']);
+
+		return $query->fetchAll(\PDO::FETCH_KEY_PAIR);
 	}
 
 	public function testPasswordForgotIsThrottledPerClient(): void {
@@ -919,6 +1065,133 @@ final class AccountManagementTest extends TestCase {
 		$this->assertSame($new, $this->reload($first)->email);
 		$this->assertNotSame($new, $this->reload($second)->email);
 		$this->assertSame((int) $first->id, MfAuth::findUserIdByEmail($new));
+	}
+
+	public function testAConfirmedEmailChangeTellsThePreviousAddressOnce(): void {
+		$user = $this->newUser('change-done', 'app-user');
+		$old = $user->email;
+		$new = $this->address('change-done-target');
+		$token = $this->emailChangeToken($user, $new);
+		$contact = self::configuredBase() . AccountApi::CONTACT_PAGE_PATH;
+		// A value that was never saved: the mail goes to the stored address.
+		$user->of(false);
+		$user->email = $this->address('change-done-unsaved');
+
+		$this->assertSame(['success' => true], AccountApi::confirmEmailChange((object) ['token' => $token]));
+
+		$this->assertSame($new, $this->reload($user)->email);
+		$this->assertSame([[$old]], array_column($this->mails, 'to'));
+		$mail = $this->mails[0];
+		$this->assertStringStartsWith('Die E-Mail-Adresse deines Kontos bei ', $mail['subject']);
+		$this->assertStringContainsString('Hallo Testperson,', $mail['body']);
+		$this->assertStringContainsString("\r\n\r\n" . $contact . "\r\n", $mail['body']);
+		$this->assertStringContainsString('<a href="' . $contact . '">', $mail['bodyHTML']);
+		foreach ($mail as $part => $text) {
+			if ($part === 'to') {
+				continue;
+			}
+			$this->assertStringNotContainsStringIgnoringCase(strstr($new, '@', true), $text, $part . ' does not name the new address.');
+			$this->assertStringNotContainsString('token=', $text, $part);
+			$this->assertStringNotContainsString(AccountApi::PASSWORD_FORGOT_PATH, $text, $part . ' does not offer a new password: the address gets no link any more.');
+		}
+
+		$this->assertApiError(400, 'token_invalid', $this->catchApiException(fn () => AccountApi::confirmEmailChange((object) ['token' => $token])));
+		$this->assertCount(1, $this->mails, 'A used link sends nothing.');
+	}
+
+	public function testAnUnusableLinkDoesNotTellThePreviousAddressAnything(): void {
+		$user = $this->newUser('change-refused', 'app-user');
+		$other = $this->newUser('change-refused-other', 'app-user');
+		$expired = $this->emailChangeToken($user, $this->address('change-refused-new'));
+		$this->expireToken($expired);
+		$overtaken = $this->emailChangeToken($user, $this->address('change-refused-new'));
+		$taken = $this->emailChangeToken($user, $other->email);
+
+		foreach (['taken address' => $taken, 'expired' => $expired, 'unknown' => self::randomToken(), 'empty' => ''] as $label => $token) {
+			$this->assertApiError(400, 'token_invalid', $this->catchApiException(fn () => AccountApi::confirmEmailChange((object) ['token' => $token])), $label);
+			$this->assertSame([], $this->mails, $label);
+		}
+
+		$this->changeAccount($user, 'admin password');
+		$this->assertApiError(400, 'token_invalid', $this->catchApiException(fn () => AccountApi::confirmEmailChange((object) ['token' => $overtaken])));
+		$this->assertSame([], $this->mails, 'password changed meanwhile');
+	}
+
+	public function testFilledMailCountersDoNotHoldBackTheMailToThePreviousAddress(): void {
+		$user = $this->newUser('change-done-quota', 'app-user');
+		$old = $user->email;
+		$this->fillMailQuota('register', $user);
+		$this->fillMailQuota('requestEmailChange', $user);
+		$this->fillResetQuota($user);
+		$counters = $this->mailCounters();
+		$token = $this->emailChangeToken($user, $this->address('change-done-quota-new'));
+		$this->mails = [];
+
+		AccountApi::confirmEmailChange((object) ['token' => $token]);
+
+		$this->assertSame([[$old]], array_column($this->mails, 'to'));
+		$this->assertStringStartsWith('Die E-Mail-Adresse deines Kontos bei ', $this->mails[0]['subject']);
+		$this->assertSame($counters, $this->mailCounters());
+	}
+
+	public function testAnAccountWithoutAddressGetsNoMailAfterItsFirstAddress(): void {
+		$user = $this->newUser('change-done-none', 'app-user', '');
+		$new = $this->address('change-done-none-new');
+
+		$this->assertSame(['success' => true], AccountApi::confirmEmailChange((object) ['token' => $this->emailChangeToken($user, $new)]));
+
+		$this->assertSame($new, $this->reload($user)->email);
+		$this->assertSame([], $this->mails);
+	}
+
+	public function testTheMailAfterAnEmailChangeLinksTheContactPageOnlyWhileItIsPublic(): void {
+		$user = $this->newUser('change-done-contact', 'app-user');
+		$this->hookIds[] = wire()->addHookAfter('Page::viewable', function (HookEvent $event): void {
+			if ($event->object->path === AccountApi::CONTACT_PAGE_PATH) {
+				$event->return = false;
+			}
+		});
+
+		AccountApi::confirmEmailChange((object) ['token' => $this->emailChangeToken($user, $this->address('change-done-contact-new'))]);
+
+		$this->assertCount(1, $this->mails);
+		$this->assertStringNotContainsString(AccountApi::CONTACT_PAGE_PATH, $this->mails[0]['body'] . $this->mails[0]['bodyHTML']);
+		$this->assertStringEndsWith("melde dich bitte gleich bei uns.\r\n", $this->mails[0]['body']);
+	}
+
+	/**
+	 * @return array<string, array{string, string}>
+	 */
+	public static function mailFailures(): array {
+		return [
+			'sending' => ['WireMail::send', 'Account mail failed: email-change-done (RuntimeException)'],
+			'writing' => ['Page::viewable', 'Account mail failed: email-change-done (RuntimeException)'],
+		];
+	}
+
+	#[DataProvider('mailFailures')]
+	public function testAFailingMailDoesNotChangeTheAnswerOfTheConfirmation(string $method, string $logLine): void {
+		$user = $this->newUser('change-done-fails', 'app-user');
+		$new = $this->address('change-done-fails-new');
+		$token = $this->emailChangeToken($user, $new);
+		$this->hookIds[] = wire()->addHookBefore($method, function (HookEvent $event) use ($method): void {
+			if ($method === 'WireMail::send' || $event->object->path === AccountApi::CONTACT_PAGE_PATH) {
+				throw new \RuntimeException('No mail today.');
+			}
+		}, ['priority' => 1]);
+
+		$this->assertSame(['success' => true], AccountApi::confirmEmailChange((object) ['token' => $token]));
+
+		$this->assertSame($new, $this->reload($user)->email);
+		$this->assertSame([], $this->mails);
+		$this->assertContains($logLine, $this->logLines);
+	}
+
+	/**
+	 * A confirmation link for a new address, made the way the route makes it (which sends mails as well).
+	 */
+	private function emailChangeToken(User $user, string $email): string {
+		return MfAuth::issueToken(MfAuth::TOKEN_EMAIL_CHANGE, ['user' => (int) $user->id, 'email' => $email, 'fp' => MfAuth::accountFingerprint($user)], MfAuth::EMAIL_CHANGE_TTL);
 	}
 
 	public function testEmailConfirmationChecksAndSavesUnderTheLockOfTheAddress(): void {
