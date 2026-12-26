@@ -14,7 +14,7 @@ use Tests\Support\Fixtures;
  * Creates its own pages with generated images and removes them afterwards.
  */
 final class FileRoutesTest extends ApiTestCase {
-	private const MAX_DIMENSION = 4096;
+	private const MAX_WIDTH = 3840;
 
 	/** @var array<string, Page>|null */
 	private static ?array $pages = null;
@@ -81,19 +81,20 @@ final class FileRoutesTest extends ApiTestCase {
 		self::assertSame(200, $wider['status']);
 		self::assertSame([$width, $height], self::imageSize($wider['raw']));
 
-		$both = $this->request(Fixtures::SMALL_IMAGE, '&width=' . ($width * 2) . '&height=' . ($height * 2));
-		self::assertSame(200, $both['status']);
-		self::assertSame([$width, $height], self::imageSize($both['raw']));
+		$higher = $this->request(Fixtures::LARGE_IMAGE, '&height=300');
+		self::assertSame(200, $higher['status']);
+		self::assertSame(Fixtures::LARGE_IMAGE_SIZE, self::imageSize($higher['raw']));
 	}
 
-	public function testWidthAboveTheLimitIsCappedAtTheLimit(): void {
+	public function testWidthAboveTheLimitIsRefused(): void {
 		[$width, $height] = Fixtures::LARGE_IMAGE_SIZE;
-		self::assertGreaterThan(self::MAX_DIMENSION, $width, 'The large test image must be wider than the limit.');
+		self::assertGreaterThan(self::MAX_WIDTH, $width, 'The large test image must be wider than the limit.');
 
-		$response = $this->request(Fixtures::LARGE_IMAGE, '&width=' . ($width - 100));
+		$largest = $this->request(Fixtures::LARGE_IMAGE, '&width=' . self::MAX_WIDTH);
+		self::assertSame(200, $largest['status']);
+		self::assertSame([self::MAX_WIDTH, (int) round($height * self::MAX_WIDTH / $width)], self::imageSize($largest['raw']));
 
-		self::assertSame(200, $response['status']);
-		self::assertSame([self::MAX_DIMENSION, (int) round($height * self::MAX_DIMENSION / $width)], self::imageSize($response['raw']));
+		self::assertSame(400, $this->request(Fixtures::LARGE_IMAGE, '&width=' . (self::MAX_WIDTH + 1))['status']);
 
 		$original = $this->request(Fixtures::LARGE_IMAGE);
 		self::assertSame([$width, $height], self::imageSize($original['raw']), 'Without a size the original stays reachable.');
@@ -139,15 +140,6 @@ final class FileRoutesTest extends ApiTestCase {
 		$list = $this->request(Fixtures::SMALL_IMAGE, '', ['If-None-Match: "other-etag", ' . $etag . ', "third"']);
 		self::assertSame(304, $list['status'], 'ETag list');
 		self::assertSame('', $list['raw']);
-	}
-
-	public function testMaxwidthAboveTheLimitIsCappedAtTheLimit(): void {
-		[$width, $height] = Fixtures::LARGE_IMAGE_SIZE;
-
-		$response = $this->request(Fixtures::LARGE_IMAGE, '&maxwidth=99999');
-
-		self::assertSame(200, $response['status']);
-		self::assertSame([self::MAX_DIMENSION, (int) round($height * self::MAX_DIMENSION / $width)], self::imageSize($response['raw']));
 	}
 
 	public function testNonPublicImageIsNeverStoredForAuthorizedUsers(): void {

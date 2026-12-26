@@ -16,6 +16,7 @@ use ProcessWire\MfAuth;
 use ProcessWire\Router;
 use ProcessWire\User;
 use ProcessWire\WireException;
+use Tests\Support\MfAuthTables;
 
 use function ProcessWire\wire;
 use function ProcessWire\wireMail;
@@ -39,8 +40,8 @@ use function ProcessWire\wireMail;
  *
  * Mails are never sent: a hook replaces WireMail::send() and records them. Log lines of MfAuth are recorded instead
  * of written. The test creates its own users and registrations (addresses at example.com) and removes them again.
- * Settings and $config values are only changed in this process; the upgrade test swaps the registration table for a
- * moment and puts it back.
+ * Settings and $config values are only changed in this process; the upgrade tests set tables of MfAuth aside for a
+ * moment (MfAuthTables).
  */
 final class AccountRegistrationTest extends TestCase {
 	private const PREFIX = 'test-fixture-account-';
@@ -374,6 +375,8 @@ final class AccountRegistrationTest extends TestCase {
 			'blank names' => [['first_name' => '  ', 'last_name' => '<b></b>'], ['first_name' => 'required', 'last_name' => 'required']],
 			'invalid email' => [['email' => 'no-address'], ['email' => 'invalid_email']],
 			'email with spaces inside' => [['email' => 'a b@example.com'], ['email' => 'invalid_email']],
+			'email with a quoted name' => [['email' => '"a b"@example.com'], ['email' => 'invalid_email']],
+			'email with another address in it' => [['email' => '"1<other@example.com>"@example.org'], ['email' => 'invalid_email']],
 			'email not a string' => [['email' => ['x@example.com']], ['email' => 'required']],
 			'short password is ignored' => [['email' => 'no-address', 'password' => '123'], ['email' => 'invalid_email']],
 			'privacy not accepted' => [['privacy_accepted' => false], ['privacy_accepted' => 'privacy_not_accepted']],
@@ -520,6 +523,8 @@ final class AccountRegistrationTest extends TestCase {
 			'not a string' => [['correct-horse-battery'], 'required'],
 			'nine characters' => ['123456789', 'password_too_short'],
 			'nine characters, multibyte' => ['äöüäöüäöü', 'password_too_short'],
+			'only spaces' => ['            ', 'password_edge_spaces'],
+			'space at the end' => [self::PASSWORD . ' ', 'password_edge_spaces'],
 		];
 	}
 
@@ -597,6 +602,40 @@ final class AccountRegistrationTest extends TestCase {
 
 		$this->assertNotSame($one['username'], $two['username']);
 		$this->assertSame($two['username'], $this->userByEmail($second)->name);
+	}
+
+	/**
+	 * AppApi looks up a login by user name first. The name of a new account must not be what it makes of the e-mail
+	 * address of somebody else.
+	 *
+	 * @return array<string, array{string, string, string}>
+	 */
+	public static function namesLikeAddresses(): array {
+		return [
+			'name and domain' => ['%s', 'example.com', '%s@example.com'],
+			'dots in both names' => ['%s.b', 'mail.example.com', '%s.b@mail.example.com'],
+			'everything in the last name' => ['%s', 'b example.com', '%s+b@example.com'],
+			'underscores and hyphens' => ['%s_b', 'my-example.com', '%s_b@my-example.com'],
+			'dots next to other separators' => ['%s_.', '-.example..com.', '%s@example.com'],
+		];
+	}
+
+	#[DataProvider('namesLikeAddresses')]
+	public function testNoUserNameIsReadAsAnAddressOfSomebodyElse(string $firstName, string $lastName, string $address): void {
+		$local = 'test-fixture-reg-' . bin2hex(random_bytes(2));
+		$address = sprintf($address, $local);
+		$owner = $this->newUser('owner', 'app-user', $address);
+		$data = $this->registration($this->address('namesake'));
+		$data->first_name = sprintf($firstName, $local);
+		$data->last_name = $lastName;
+		AccountApi::register($data);
+
+		$name = $this->confirm($this->tokenFromMail(0))['username'];
+
+		$this->assertStringNotContainsString('.', $name);
+		$this->assertMatchesRegularExpression('/^[a-z0-9]+([-_][a-z0-9]+)*$/', $name);
+		$this->assertSame(0, (int) wire('users')->get(Auth::getLoginUserSelector('name', $address))->id, $name);
+		$this->assertSame((int) $owner->id, (int) wire('users')->get(Auth::getLoginUserSelector('email', $address))->id);
 	}
 
 	#[DataProvider('unusableTokens')]
@@ -935,8 +974,7 @@ final class AccountRegistrationTest extends TestCase {
 	public function testFailedUpgradeFails(): void {
 		$database = wire('database');
 		$table = MfAuth::tableRegistrations;
-		$backup = $table . '_test_' . bin2hex(random_bytes(3));
-		$database->exec('RENAME TABLE `' . $table . '` TO `' . $backup . '`');
+		MfAuthTables::setAside($table);
 		try {
 			// Rows of version 1.1 without user_id: the new unique key on `email` cannot be added.
 			$database->exec('CREATE TABLE `' . $table . '` (`id` int(11) NOT NULL AUTO_INCREMENT, `created` datetime NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB');
@@ -944,7 +982,7 @@ final class AccountRegistrationTest extends TestCase {
 
 			$error = null;
 			try {
-				wire('modules')->get('MfAuth')->upgrade('1.1.0', '1.2.0');
+				wire('modules')->get('MfAuth')->upgrade('1.1.0', '1.3.0');
 			} catch (\Throwable $e) {
 				$error = $e;
 			}
@@ -952,8 +990,7 @@ final class AccountRegistrationTest extends TestCase {
 			// ProcessWire keeps the old version after an exception, so the upgrade runs again on the next refresh.
 			$this->assertNotNull($error, 'A failed upgrade must throw.');
 		} finally {
-			$database->exec('DROP TABLE IF EXISTS `' . $table . '`');
-			$database->exec('RENAME TABLE `' . $backup . '` TO `' . $table . '`');
+			MfAuthTables::putBack();
 		}
 	}
 
@@ -961,7 +998,23 @@ final class AccountRegistrationTest extends TestCase {
 		$columns = wire('database')->query('SHOW COLUMNS FROM `' . MfAuth::tableRegistrations . '`')->fetchAll(\PDO::FETCH_COLUMN);
 		sort($columns);
 		$this->assertSame(['created', 'email', 'expires', 'first_name', 'id', 'last_name', 'token_hash'], $columns, 'Run Modules > Refresh to upgrade MfAuth.');
-		$this->assertSame('1.2.0', MfAuth::getModuleInfo()['version']);
+		$this->assertSame('1.3.0', MfAuth::getModuleInfo()['version']);
+	}
+
+	public function testUpgradeCreatesTheTableOfTheSessions(): void {
+		$database = wire('database');
+		$table = MfAuth::tableSessions;
+		$this->assertSame(1, $database->query('SHOW TABLES LIKE ' . $database->quote($table))->rowCount(), 'Run Modules > Refresh to upgrade MfAuth.');
+		MfAuthTables::setAside($table);
+		try {
+			// Runs twice without an error, e.g. after an upgrade that failed at the end.
+			wire('modules')->get('MfAuth')->upgrade('1.2.0', '1.3.0');
+			wire('modules')->get('MfAuth')->upgrade('1.2.0', '1.3.0');
+
+			$this->assertSame(['user_id', 'generation'], $database->query('SHOW COLUMNS FROM `' . $table . '`')->fetchAll(\PDO::FETCH_COLUMN));
+		} finally {
+			MfAuthTables::putBack();
+		}
 	}
 
 	// ---- Helpers ---------------------------------------------------------------------------------------------

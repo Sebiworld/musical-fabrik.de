@@ -16,8 +16,8 @@ require_once __DIR__ . '/GeneralApi.class.php';
  *   and `registration/confirm` answers like an unknown route, except for the link of a registration that is still
  *   open.
  * - Spam protection: requests per client and route are limited (429 `too_many_requests`), mails per address as
- *   well (further requests are answered alike, without mail), and a filled honeypot input (`website`) is answered
- *   like success without doing anything.
+ *   well, separately for password resets, security notices and all other mails (further requests are answered alike,
+ *   without mail), and a filled honeypot input (`website`) is answered like success without doing anything.
  * - Responses contain only data of the own account.
  *
  * Account management (managementRoutes(), always available):
@@ -29,7 +29,9 @@ require_once __DIR__ . '/GeneralApi.class.php';
  *   in the admin only: 403 `account_managed_in_admin`, checked before the password.
  * - Links work once and stop working when the password or the address of the account changed meanwhile, or when the
  *   account became inactive or an admin account. Setting a password ends every login of the account (MfAuth hooks),
- *   a password change gives this device a new refresh token.
+ *   a password change gives this device a new refresh token. Checking and setting a password happens under the lock of
+ *   the account, so of two changes at the same time the second one meets the new password.
+ * - "Every login" means the tokens of the app and the PHP sessions of the account, the admin included.
  * - Requests that check a password or send mails are limited per client and route like the registration.
  */
 class AccountApi {
@@ -44,8 +46,15 @@ class AccountApi {
 	/** Cache prefix of the request counters per client. */
 	const THROTTLE_PREFIX = 'account-requests-';
 
-	/** Account mails per address within THROTTLE_WINDOW seconds. */
+	/** Account mails per address and purpose within THROTTLE_WINDOW seconds. */
 	const ADDRESS_LIMIT = 3;
+
+	/** Purposes of the mail counters (part of the cache name): requests for one purpose never use up another. */
+	const ADDRESS_QUOTA_OTHER = 0;
+
+	const ADDRESS_QUOTA_PASSWORD_RESET = 1;
+
+	const ADDRESS_QUOTA_SECURITY_NOTICE = 2;
 
 	/** Cache prefix of the mail counters per address. */
 	const ADDRESS_PREFIX = 'account-address-';
@@ -198,7 +207,7 @@ class AccountApi {
 	 * password and logs it in; answers like a login ({refresh_token, username}). Works while registration is switched
 	 * off.
 	 *
-	 * The token is checked first, so the password rules cannot be probed without a valid link. A missing or too short
+	 * The token is checked first, so the password rules cannot be probed without a valid link. A missing or unsuitable
 	 * password gives 400 `invalid_parameters` and leaves the registration open, so the link can be used again.
 	 */
 	public static function confirmRegistration($data) {
@@ -314,7 +323,7 @@ class AccountApi {
 		if ($user === null || $email === '' || !MfAuth::isActiveAccount($user) || MfAuth::isAdminAccount($user)) {
 			return;
 		}
-		if (!self::takeAddressQuota($email)) {
+		if (!self::takeAddressQuota($email, self::ADDRESS_QUOTA_PASSWORD_RESET)) {
 			return;
 		}
 
@@ -327,12 +336,14 @@ class AccountApi {
 
 	/**
 	 * POST account/password-reset: token, password. Sets the new password and ends every login of the account.
-	 * The token is checked first, so the password rules cannot be probed without a valid link; a missing or too short
-	 * password gives 400 `invalid_parameters` and leaves the link usable.
+	 * The token is checked first, so the password rules cannot be probed without a valid link; a missing or unsuitable
+	 * password gives 400 `invalid_parameters` and leaves the link usable. Without the lock of the account the link is not
+	 * used up either and the answer is 400 `token_invalid`.
 	 */
 	public static function passwordReset($data) {
 		$token = self::tokenFromRequest($data);
-		if ($token === '' || self::accountOfToken(MfAuth::peekToken(MfAuth::TOKEN_PASSWORD_RESET, $token)) === null) {
+		$user = $token !== '' ? self::accountOfToken(MfAuth::peekToken(MfAuth::TOKEN_PASSWORD_RESET, $token)) : null;
+		if ($user === null) {
 			self::invalidToken();
 		}
 
@@ -342,12 +353,19 @@ class AccountApi {
 			throw new AppApiException('Invalid parameters', 400, ['errorcode' => 'invalid_parameters', 'fields' => ['password' => $problem]]);
 		}
 
-		$user = self::accountOfToken(MfAuth::consumeToken(MfAuth::TOKEN_PASSWORD_RESET, $token));
-		if ($user === null) {
+		$id = (int) $user->id;
+		if (!MfAuth::lockAccount($id)) {
 			self::invalidToken();
 		}
-
-		self::savePassword($user, $password);
+		try {
+			$user = self::accountOfToken(MfAuth::consumeToken(MfAuth::TOKEN_PASSWORD_RESET, $token));
+			if ($user === null) {
+				self::invalidToken();
+			}
+			self::savePassword($user, $password);
+		} finally {
+			MfAuth::unlockAccount($id);
+		}
 		wire('log')->save(MfAuth::logName, 'Password of account ' . $user->id . ' reset with a link.');
 
 		return ['success' => true];
@@ -391,13 +409,7 @@ class AccountApi {
 		}
 
 		if (!empty($changes)) {
-			$outputFormatting = $user->of();
-			$user->of(false);
-			foreach ($changes as $key => $value) {
-				$user->set($key, $value);
-			}
-			wire('users')->save($user);
-			$user->of($outputFormatting);
+			self::saveAccountFields($user, $changes);
 		}
 
 		return GeneralApi::currentUser((object) []);
@@ -434,18 +446,19 @@ class AccountApi {
 
 			return ['email' => $email, 'password' => $password];
 		});
-		self::checkPassword($user, $input['password']);
+		$fingerprint = self::checkPassword($user, $input['password']);
 
-		MfAuth::afterResponse(fn () => self::sendEmailChangeMails($user, $input['email']));
+		MfAuth::afterResponse(fn () => self::sendEmailChangeMails($user, $input['email'], $fingerprint));
 
 		return self::accepted();
 	}
 
 	/**
 	 * Mails of an e-mail change, each within the mail limit of its address: a confirmation link to a free new
-	 * address or the mail "you already have an account" to a taken one, and a notice to the current address.
+	 * address or the mail "you already have an account" to a taken one, and a notice to the current address. The link
+	 * carries the fingerprint of the account from the password check, so a password set since then makes it unusable.
 	 */
-	protected static function sendEmailChangeMails(User $user, string $email): void {
+	protected static function sendEmailChangeMails(User $user, string $email, string $fingerprint): void {
 		if (self::takeAddressQuota($email)) {
 			if (MfAuth::findUserIdByEmail($email, (int) $user->id) > 0) {
 				self::sendEmailTakenMail($email);
@@ -453,14 +466,14 @@ class AccountApi {
 				$token = MfAuth::issueToken(MfAuth::TOKEN_EMAIL_CHANGE, [
 					'user' => (int) $user->id,
 					'email' => $email,
-					'fp' => MfAuth::accountFingerprint($user),
+					'fp' => $fingerprint,
 				], MfAuth::EMAIL_CHANGE_TTL);
 				self::sendEmailConfirmMail($email, $token);
 			}
 		}
 
 		$currentEmail = trim((string) $user->email);
-		if ($currentEmail !== '' && self::takeAddressQuota($currentEmail)) {
+		if ($currentEmail !== '' && self::takeAddressQuota($currentEmail, self::ADDRESS_QUOTA_SECURITY_NOTICE)) {
 			self::sendEmailChangeNotice($user, $currentEmail);
 		}
 	}
@@ -488,10 +501,8 @@ class AccountApi {
 				self::invalidToken();
 			}
 
-			$user->of(false);
-			$user->email = $email;
 			try {
-				wire('users')->save($user);
+				self::saveAccountFields($user, ['email' => $email]);
 			} catch (WireException $e) {
 				// The unique address check of MfAuth: taken in the meantime.
 				wire('pages')->uncacheAll();
@@ -507,7 +518,9 @@ class AccountApi {
 
 	/**
 	 * POST account/password-change: current_password, password. Sets the new password, ends every login of the
-	 * account and answers like a login ({refresh_token, username}) with a new refresh token for this device.
+	 * account and answers like a login ({refresh_token, username}) with a new refresh token for this device. Of two
+	 * changes at the same time the second one gets 403 `wrong_password`; if the lock of the account cannot be had, the
+	 * answer is 429 `too_many_requests`.
 	 */
 	public static function changePassword($data) {
 		$user = self::requireLogin();
@@ -530,20 +543,28 @@ class AccountApi {
 
 			return ['current' => $current, 'password' => $password];
 		});
-		self::checkPassword($user, $input['current']);
+		$id = (int) $user->id;
+		if (!MfAuth::lockAccount($id)) {
+			self::tooManyRequests(1);
+		}
+		try {
+			self::checkPassword($user, $input['current']);
+			self::savePassword($user, $input['password']);
+			wire('log')->save(MfAuth::logName, 'Password of account ' . $id . ' changed in the app.');
 
-		self::savePassword($user, $input['password']);
-		wire('log')->save(MfAuth::logName, 'Password of account ' . $user->id . ' changed in the app.');
-
-		return self::loginResponse($user);
+			return self::loginResponse($user);
+		} finally {
+			MfAuth::unlockAccount($id);
+		}
 	}
 
 	/**
-	 * POST account/logout-all: ends every login of the account, this one included.
+	 * POST account/logout-all: ends every login of the account, this one included: the tokens in all applications and
+	 * the PHP sessions, also those of the admin (MfAuth::revokeLogins()).
 	 */
 	public static function logoutAll($data) {
 		$user = self::requireLogin();
-		$count = Auth::revokeAllTokens($user);
+		$count = wire('modules')->get('MfAuth')->revokeLogins((int) $user->id, 'logged out everywhere');
 		wire('log')->save(MfAuth::logName, 'Account ' . $user->id . ' logged out everywhere (' . $count . ').');
 
 		return ['success' => true];
@@ -610,11 +631,19 @@ class AccountApi {
 		}
 	}
 
-	protected static function checkPassword(User $user, string $password): void {
-		if (!$user->pass->matches($password)) {
+	/**
+	 * Checks the password of the logged-in account against the stored one, or ForbiddenException 403 `wrong_password`.
+	 * Returns the fingerprint of the account (MfAuth::accountFingerprint()) from before the check: if another request
+	 * changes the password meanwhile, the check fails or the fingerprint is outdated, never neither.
+	 */
+	protected static function checkPassword(User $user, string $password): string {
+		$fingerprint = MfAuth::accountFingerprint($user);
+		if (!MfAuth::storedPassword($user)->matches($password)) {
 			wire('log')->save(MfAuth::logName, 'Wrong password for account ' . $user->id . ' in the app.');
 			throw new ForbiddenException('Wrong password', 403, ['errorcode' => 'wrong_password']);
 		}
+
+		return $fingerprint;
 	}
 
 	/**
@@ -623,12 +652,30 @@ class AccountApi {
 	 * the account (MfAuth::accountFingerprint()) stop working.
 	 */
 	protected static function savePassword(User $user, string $password): void {
+		$outputFormatting = $user->of(false);
+		$user->pass->salt = '';
+		self::saveAccountFields($user, ['pass' => $password]);
+		$user->of($outputFormatting);
+	}
+
+	/**
+	 * Sets and saves single fields of an existing account. Everything else keeps its value in the database: saving the
+	 * whole account would also write its status and name as they were when this request loaded it, over a change made
+	 * since then. The hooks of a saved field run (MfAuth ends logins and checks the address there), the ones of a saved
+	 * page (Pages::saveReady, Pages::saved) do not.
+	 *
+	 * @param array<string, mixed> $values field name => value
+	 */
+	protected static function saveAccountFields(User $user, array $values): void {
 		$outputFormatting = $user->of();
 		$user->of(false);
-		$user->pass->salt = '';
-		$user->pass = $password;
-		wire('users')->save($user);
+		foreach ($values as $name => $value) {
+			$user->set($name, $value);
+			wire('pages')->saveField($user, $name);
+		}
 		$user->of($outputFormatting);
+		// Pages::saved() does this for a saved page.
+		wire('cache')->maintenance($user);
 	}
 
 	/**
@@ -763,17 +810,32 @@ class AccountApi {
 	}
 
 	/**
-	 * Code of the problem with a new password (`required`, `password_too_short`), or null if it can be used.
+	 * Code of the problem with a new password (`required`, `password_edge_spaces`, `password_too_short`), or null if it
+	 * can be used. Passwords are stored without surrounding whitespace, so a password that starts or ends with it could
+	 * not be used to log in as typed.
 	 */
 	protected static function passwordProblem(string $password): ?string {
 		if ($password === '') {
 			return 'required';
+		}
+		if (self::hasEdgeSpaces($password)) {
+			return 'password_edge_spaces';
 		}
 		if (mb_strlen($password) < self::PASSWORD_MIN_LENGTH) {
 			return 'password_too_short';
 		}
 
 		return null;
+	}
+
+	/**
+	 * Whether a text starts or ends with whitespace as String.prototype.trim() of JavaScript removes it (Unicode spaces,
+	 * line breaks and the byte order mark included), or with a character that trim() of PHP removes.
+	 */
+	protected static function hasEdgeSpaces(string $text): bool {
+		$space = '[\x{9}-\x{D}\x{20}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]';
+
+		return trim($text) !== $text || preg_match('/^' . $space . '|' . $space . '$/Du', $text) === 1;
 	}
 
 	/**
@@ -784,7 +846,9 @@ class AccountApi {
 	}
 
 	/**
-	 * Valid, normalized e-mail address, or '' if the value is no valid address.
+	 * Valid, normalized e-mail address, or '' if the value is no valid address. Addresses that need quotes or contain
+	 * characters with a meaning in mail headers (`"<>,;()\[]`, whitespace, control characters) count as invalid: they are
+	 * formally possible, but WireMail reads them as something other than one plain address.
 	 */
 	protected static function sanitizeEmail($value): string {
 		if (!is_string($value)) {
@@ -792,6 +856,10 @@ class AccountApi {
 		}
 		$value = trim($value);
 		if ($value === '' || strlen($value) > self::EMAIL_MAX_LENGTH) {
+			return '';
+		}
+		// Not 0: a match, or no valid UTF-8.
+		if (preg_match('/["<>,;()\\\\\[\]\p{Z}\p{C}]/u', $value) !== 0) {
 			return '';
 		}
 		$email = wire('sanitizer')->email($value);
@@ -828,10 +896,7 @@ class AccountApi {
 		if (!$guard->lock() || $guard->isLimitReached()) {
 			$retryAfter = max(1, $guard->retryAfter());
 			$guard->unlock();
-			if (!headers_sent()) {
-				header('Retry-After: ' . $retryAfter);
-			}
-			throw new AppApiException('Too many requests. Please try again later.', 429, ['errorcode' => 'too_many_requests']);
+			self::tooManyRequests($retryAfter);
 		}
 
 		try {
@@ -844,11 +909,19 @@ class AccountApi {
 		return $result;
 	}
 
+	protected static function tooManyRequests(int $retryAfter): never {
+		if (!headers_sent()) {
+			header('Retry-After: ' . $retryAfter);
+		}
+		throw new AppApiException('Too many requests. Please try again later.', 429, ['errorcode' => 'too_many_requests']);
+	}
+
 	/**
-	 * Counts an account mail for an address. False once the address got ADDRESS_LIMIT mails within the window.
+	 * Counts an account mail for an address. False once the address got ADDRESS_LIMIT mails of this purpose
+	 * (ADDRESS_QUOTA_*) within the window.
 	 */
-	protected static function takeAddressQuota(string $email): bool {
-		$guard = new FormSubmissionGuard(0, MfAuth::normalizeEmail($email), self::ADDRESS_LIMIT, self::THROTTLE_WINDOW, self::ADDRESS_PREFIX);
+	protected static function takeAddressQuota(string $email, int $purpose = self::ADDRESS_QUOTA_OTHER): bool {
+		$guard = new FormSubmissionGuard($purpose, MfAuth::normalizeEmail($email), self::ADDRESS_LIMIT, self::THROTTLE_WINDOW, self::ADDRESS_PREFIX);
 		// Check and count under a lock, so parallel requests for one address cannot all pass the check. Without the
 		// lock no mail is sent.
 		if (!$guard->lock()) {
@@ -907,12 +980,14 @@ class AccountApi {
 	}
 
 	/**
-	 * User name from first and last name, with a number appended while the name is taken.
+	 * User name from first and last name, with a number appended while the name is taken. It contains no dots: AppApi
+	 * looks up a login by user name first and turns the @ of an e-mail address into a hyphen for it. Every address
+	 * contains a dot, so no address is read as the name of another account.
 	 */
 	protected static function uniqueUserName(string $firstName, string $lastName): string {
 		$sanitizer = wire('sanitizer');
 		$base = $sanitizer->pageName(trim($firstName . ' ' . $lastName), Sanitizer::translate, 40);
-		$base = trim($base, '-_.');
+		$base = trim((string) preg_replace('/[-_]*\.[-_.]*/', '-', $base), '-_');
 		if ($base === '') {
 			$base = 'user';
 		}

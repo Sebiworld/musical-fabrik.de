@@ -639,6 +639,35 @@ final class Fixtures {
 		}
 	}
 
+	public const IMAGE_SIZES_PAGE_NAME = 'test-fixture-image-sizes';
+	public const IMAGE_SIZES_IMAGE = 'test-fixture-sizes.jpg';
+	public const IMAGE_SIZES_IMAGE_SIZE = [4000, 400];
+	public const IMAGE_SIZES_SVG = 'test-fixture-sizes.svg';
+	public const IMAGE_SIZES_FILES = ['test-fixture-sizes.pdf', 'test-fixture-sizes.mp3'];
+
+	/**
+	 * Creates a published page for the image sizes of the file endpoint: a
+	 * JPEG above the largest size (main_image), an SVG (card_image), a PDF
+	 * and an audio file (files). Remove it again with deleteImageSizesPage().
+	 */
+	public static function createImageSizesPage(): Page {
+		self::deleteImageSizesPage();
+		$page = self::newPage('default_page', wire('pages')->get('/'), self::IMAGE_SIZES_PAGE_NAME, 'Test Fixture Image Sizes');
+		self::addGeneratedImage($page, 'main_image', self::IMAGE_SIZES_IMAGE, ...self::IMAGE_SIZES_IMAGE_SIZE);
+		self::addGeneratedFile($page, 'card_image', self::IMAGE_SIZES_SVG, '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><rect width="40" height="20"/></svg>');
+		foreach (self::IMAGE_SIZES_FILES as $basename) {
+			self::addGeneratedFile($page, 'files', $basename, 'content of ' . $basename);
+		}
+
+		return $page;
+	}
+
+	public static function deleteImageSizesPage(): void {
+		foreach (wire('pages')->find('parent=1, name=' . self::IMAGE_SIZES_PAGE_NAME . ', include=all') as $page) {
+			wire('pages')->delete($page, true);
+		}
+	}
+
 	public const PORTRAITS_CONTAINER_PATH = '/projekte/test-fixture-project/mitwirkenden_portraits/';
 	public const PORTRAIT_FIXTURE_PREFIX = 'test-fixture-portrait-access-';
 
@@ -2012,6 +2041,21 @@ final class Fixtures {
 		self::addImage($page, $field, $path);
 		unlink($path);
 		@rmdir($tmp);
+	}
+
+	/**
+	 * Adds a file with this content to a file or image field of a page that has no files yet, or only files of this
+	 * method and addGeneratedImage().
+	 */
+	public static function addGeneratedFile(Page $page, string $field, string $basename, string $content): void {
+		if (count($page->filesManager->getFiles()) === 0) {
+			self::assertFilesDirectoryIsFree($page);
+		}
+
+		$path = sys_get_temp_dir() . '/' . $basename;
+		file_put_contents($path, $content);
+		self::addImage($page, $field, $path);
+		unlink($path);
 	}
 
 	private static function assertFilesDirectoryIsFree(Page $page): void {

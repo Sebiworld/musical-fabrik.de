@@ -120,6 +120,11 @@ final class AccountRoutesTest extends ApiTestCase {
 		self::assertSame('invalid_parameters', $short['json']['errorcode'] ?? null);
 		self::assertSame(['password' => 'password_too_short'], $short['json']['fields'] ?? null);
 
+		$space = $this->post('account/password-reset', ['token' => $token, 'password' => self::NEW_PASSWORD . ' ']);
+		self::assertSame(400, $space['status'], $space['raw']);
+		self::assertSame('invalid_parameters', $space['json']['errorcode'] ?? null);
+		self::assertSame(['password' => 'password_edge_spaces'], $space['json']['fields'] ?? null);
+
 		$response = $this->post('account/password-reset', ['token' => $token, 'password' => self::NEW_PASSWORD]);
 
 		self::assertSame(200, $response['status'], $response['raw']);
@@ -342,6 +347,59 @@ final class AccountRoutesTest extends ApiTestCase {
 			}
 		}
 		self::assertTrue($this->reload($user)->pass->matches(self::NEW_PASSWORD));
+	}
+
+	/**
+	 * Both requests bring the current password. This process holds the lock of the account until both of them wait
+	 * for it, so they are at the same step when it is released.
+	 */
+	public function testOfTwoPasswordChangesAtTheSameTimeOnlyOneSucceeds(): void {
+		$user = $this->newUser('change-parallel', 'app-user');
+		$id = (int) $user->id;
+		$access = $this->login($user)['access'];
+		$requests = [];
+		$passwords = [];
+		for ($i = 0; $i < 2; $i++) {
+			$passwords[$i] = 'parallel-password-' . $i;
+			$requests[] = [
+				'POST', 'account/password-change',
+				['Content-Type: application/json', 'X-Forwarded-For: 203.0.113.' . (120 + $i), 'Authorization: Bearer ' . $access],
+				json_encode(['current_password' => self::PASSWORD, 'password' => $passwords[$i]]),
+			];
+		}
+		$query = wire('database')->prepare("SELECT COUNT(*) FROM `information_schema`.`PROCESSLIST` WHERE `STATE`='User lock' AND LOCATE(:lock, `INFO`)>0");
+
+		self::assertTrue(MfAuth::lockAccount($id));
+		$locked = true;
+		$waiting = 0;
+		try {
+			$responses = $this->apiRequestsInParallel($requests, function () use ($id, $query, &$locked, &$waiting): bool {
+				$query->execute([':lock' => MfAuth::accountLockName($id)]);
+				$waiting = (int) $query->fetchColumn();
+				if ($waiting === 2) {
+					MfAuth::unlockAccount($id);
+					$locked = false;
+				}
+
+				return !$locked;
+			});
+		} finally {
+			if ($locked) {
+				MfAuth::unlockAccount($id);
+			}
+		}
+
+		$raw = implode("\n", array_map(fn (array $response) => $response['status'] . ' ' . ($response['status'] === 200 ? '' : $response['raw']), $responses));
+		self::assertSame(2, $waiting, 'Both requests wait for the lock of the account. ' . $raw);
+		$winners = array_keys(array_column($responses, 'status'), 200, true);
+		self::assertCount(1, $winners, $raw);
+		$refused = $responses[1 - $winners[0]];
+		self::assertSame(403, $refused['status'], $raw);
+		self::assertSame('wrong_password', json_decode($refused['raw'], true)['errorcode'] ?? null);
+		self::assertTrue($this->reload($user)->pass->matches($passwords[$winners[0]]), 'The password of the change that succeeded.');
+		$refresh = json_decode($responses[$winners[0]]['raw'], true)['refresh_token'];
+		self::assertSame(200, $this->apiRequest('POST', 'auth/access', ['Authorization: Bearer ' . $refresh])['status']);
+		self::assertSame(1, $this->countApptokens($id));
 	}
 
 	public function testParallelConfirmationsOfOneAddressGiveItToOneAccount(): void {

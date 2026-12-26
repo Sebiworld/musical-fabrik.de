@@ -37,6 +37,10 @@ use function ProcessWire\wire;
  *   deleting an account in the admin end every login of the account; other saves keep them. A deletion ends the
  *   logins and removes the references even if ending them in the hook fails.
  * - An address is checked and saved under its lock, in the e-mail confirmation and in the registration.
+ * - Mails are limited per address and purpose: registrations and e-mail changes never use up the mails with reset
+ *   links or the notices to the current address.
+ * - A password change by another request counts at once: the old password is refused, a login that was checked with it
+ *   gets no token, a link requested with it does not work, and a second change at the same time is refused.
  *
  * Mails are never sent: a hook replaces WireMail::send() and records them. Log lines of MfAuth are recorded instead
  * of written. The test creates its own users, a portrait and tokens (names and addresses with the prefix below) and
@@ -307,6 +311,48 @@ final class AccountManagementTest extends TestCase {
 		$this->assertCount(AccountApi::ADDRESS_LIMIT, $this->mails);
 	}
 
+	/**
+	 * @return array<string, array{string}>
+	 */
+	public static function otherAccountMails(): array {
+		return [
+			'registrations' => ['register'],
+			'registrations sent again' => ['resendRegistration'],
+			'e-mail changes' => ['requestEmailChange'],
+		];
+	}
+
+	#[DataProvider('otherAccountMails')]
+	public function testOtherMailsDoNotUseUpTheResetLinks(string $method): void {
+		$user = $this->newUser('forgot-quota', 'app-user');
+		$this->fillMailQuota($method, $user);
+		$this->mails = [];
+
+		$this->assertSame(['success' => true, 'responseCode' => 202], AccountApi::passwordForgot((object) ['login' => $user->email]));
+
+		$this->assertSame([[$user->email]], array_column($this->mails, 'to'));
+		$this->tokenFromMail(0, '/passwort-zuruecksetzen');
+	}
+
+	/**
+	 * Requests a mail of this kind to the address of the account until no more mails go out to it.
+	 */
+	private function fillMailQuota(string $method, User $user): void {
+		$current = wire('user');
+		for ($i = 0; $i < AccountApi::ADDRESS_LIMIT + 2; $i++) {
+			$_SERVER['REMOTE_ADDR'] = '203.0.113.' . (60 + $i);
+			if ($method === 'requestEmailChange') {
+				wire('users')->setCurrentUser($user);
+				AccountApi::requestEmailChange((object) ['email' => $this->address('quota-' . $i), 'password' => self::PASSWORD]);
+				wire('users')->setCurrentUser($current);
+			} else {
+				AccountApi::$method((object) ['first_name' => 'Testperson', 'last_name' => 'Test', 'email' => $user->email, 'privacy_accepted' => true]);
+			}
+		}
+		$sent = array_filter($this->mails, fn (array $mail) => $mail['to'] === [$user->email]);
+		$this->assertCount(AccountApi::ADDRESS_LIMIT, $sent, 'Still at most three mails of one kind.');
+	}
+
 	public function testPasswordForgotIsThrottledPerClient(): void {
 		for ($i = 0; $i < AccountApi::THROTTLE_LIMIT; $i++) {
 			AccountApi::passwordForgot((object) ['login' => $this->address('forgot-throttle-' . $i)]);
@@ -401,7 +447,43 @@ final class AccountManagementTest extends TestCase {
 			'not a string' => [['correct-horse-battery'], 'required'],
 			'9 characters' => ['123456789', 'password_too_short'],
 			'9 multibyte characters' => ['äöüäöüäöü', 'password_too_short'],
+			'only spaces' => ['            ', 'password_edge_spaces'],
+			'one space' => [' ', 'password_edge_spaces'],
+			'9 characters and a space' => ['123456789 ', 'password_edge_spaces'],
+			'short with a space' => [' short', 'password_edge_spaces'],
+			'space at the start' => [' ' . self::NEW_PASSWORD, 'password_edge_spaces'],
+			'line break at the end' => [self::NEW_PASSWORD . "\n", 'password_edge_spaces'],
 		];
+	}
+
+	/**
+	 * Every character that String.prototype.trim() of JavaScript removes.
+	 */
+	public function testPasswordsMayNotStartOrEndWithWhitespace(): void {
+		$problem = new \ReflectionMethod(AccountApi::class, 'passwordProblem');
+		$codepoints = [...range(0x09, 0x0D), 0x20, 0xA0, 0x1680, ...range(0x2000, 0x200A), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF];
+		$this->assertCount(25, $codepoints);
+		foreach ($codepoints as $codepoint) {
+			$space = mb_chr($codepoint);
+			$label = sprintf('U+%04X', $codepoint);
+			$this->assertSame('password_edge_spaces', $problem->invoke(null, $space . self::PASSWORD), $label . ' at the start');
+			$this->assertSame('password_edge_spaces', $problem->invoke(null, self::PASSWORD . $space), $label . ' at the end');
+			$this->assertSame('password_edge_spaces', $problem->invoke(null, str_repeat($space, 12)), $label . ' only');
+			$this->assertNull($problem->invoke(null, 'correct' . $space . 'horse'), $label . ' inside');
+		}
+		// Not whitespace for trim(): next line, zero width space, Mongolian vowel separator.
+		foreach ([0x85, 0x200B, 0x180E] as $codepoint) {
+			$this->assertNull($problem->invoke(null, self::PASSWORD . mb_chr($codepoint)), sprintf('U+%04X', $codepoint));
+		}
+	}
+
+	public function testPasswordWithSpacesInsideWorksForTheLogin(): void {
+		$user = $this->newUser('reset-inner-space', 'app-user');
+		$password = 'correct  horse battery';
+
+		AccountApi::passwordReset((object) ['token' => $this->resetToken($user), 'password' => $password]);
+
+		$this->assertArrayHasKey('refresh_token', $this->login($user, $password)['login']);
 	}
 
 	#[DataProvider('unusablePasswords')]
@@ -469,6 +551,68 @@ final class AccountManagementTest extends TestCase {
 
 		$this->assertTrue($this->accessWorks($device['access']));
 		$this->assertTrue($this->refreshWorks($device['refresh']));
+	}
+
+	/**
+	 * @return array<string, array{string, string, mixed}>
+	 */
+	public static function savesDuringABlock(): array {
+		return [
+			'profile' => ['profile', 'first_name', 'Erika'],
+			'password change' => ['password-change', 'pass', null],
+			'password reset' => ['password-reset', 'pass', null],
+			'e-mail change' => ['email-change', 'email', null],
+		];
+	}
+
+	/**
+	 * Another request unpublishes and renames the account while this one saves. Only the fields of this request are
+	 * written.
+	 */
+	#[DataProvider('savesDuringABlock')]
+	public function testSavingAnAccountDoesNotUndoABlockByAnotherRequest(string $method, string $field, mixed $value): void {
+		$user = $this->newUser('save-block', 'app-user');
+		$id = (int) $user->id;
+		$device = $this->login($user);
+		$reset = $method === 'password-reset' ? $this->resetToken($user) : '';
+		$newAddress = $this->address('save-block-new');
+		$link = MfAuth::issueToken(MfAuth::TOKEN_EMAIL_CHANGE, ['user' => $id, 'email' => $newAddress, 'fp' => MfAuth::accountFingerprint($user)], MfAuth::EMAIL_CHANGE_TTL);
+		$newName = $user->name . '-renamed';
+		$blocked = 0;
+		$hook = wire()->addHookBefore('Pages::savePageOrFieldReady', function (HookEvent $event) use ($id, $newName, &$blocked): void {
+			if ((int) $event->arguments(0)->id !== $id) {
+				return;
+			}
+			$query = wire('database')->prepare('UPDATE `pages` SET `status`=`status`|:flag, `name`=:name WHERE `id`=:id');
+			$query->execute([':flag' => Page::statusUnpublished, ':name' => $newName, ':id' => $id]);
+			$blocked++;
+		});
+		if (in_array($method, ['profile', 'password-change'], true)) {
+			wire('users')->setCurrentUser($user);
+		}
+
+		try {
+			match ($method) {
+				'profile' => AccountApi::updateProfile((object) ['first_name' => 'Erika', 'last_name' => 'Musterfrau']),
+				'password-change' => AccountApi::changePassword((object) ['current_password' => self::PASSWORD, 'password' => self::NEW_PASSWORD]),
+				'password-reset' => AccountApi::passwordReset((object) ['token' => $reset, 'password' => self::NEW_PASSWORD]),
+				'email-change' => AccountApi::confirmEmailChange((object) ['token' => $link]),
+			};
+		} finally {
+			wire()->removeHook($hook);
+			wire('users')->setCurrentUser(wire('users')->getGuestUser());
+		}
+
+		$this->assertGreaterThan(0, $blocked);
+		$stored = $this->reload($user);
+		$this->assertTrue($stored->isUnpublished(), 'The account stays blocked.');
+		$this->assertSame($newName, $stored->name);
+		if ($field === 'pass') {
+			$this->assertTrue($stored->pass->matches(self::NEW_PASSWORD));
+			$this->assertFalse($this->refreshWorks($device['refresh']));
+		} else {
+			$this->assertSame($value ?? $newAddress, (string) $stored->get($field));
+		}
 	}
 
 	/**
@@ -592,6 +736,87 @@ final class AccountManagementTest extends TestCase {
 		$this->assertNotSame($other->email, $this->reload($user)->email);
 	}
 
+	public function testRegistrationsDoNotUseUpTheNoticeToTheCurrentAddress(): void {
+		$user = $this->newUser('change-quota', 'app-user');
+		$this->fillMailQuota('register', $user);
+		$this->mails = [];
+		wire('users')->setCurrentUser($user);
+		$new = $this->address('change-quota-new');
+
+		AccountApi::requestEmailChange((object) ['email' => $new, 'password' => self::PASSWORD]);
+
+		$this->assertSame([[$new], [$user->email]], array_column($this->mails, 'to'));
+	}
+
+	public function testLinkOfAnEmailChangeDoesNotSurviveAPasswordSetBeforeItsMail(): void {
+		$user = $this->newUser('change-overtaken', 'app-user');
+		$old = $user->email;
+		$cache = wire('cache');
+		// The mails go out after the response. Counting them is the last step before the link is made.
+		$changed = false;
+		$replacement = new class(function () use ($user, &$changed): void {
+			if (!$changed) {
+				$changed = true;
+				$this->setPasswordElsewhere($user);
+			}
+		}) extends \ProcessWire\WireCache {
+			public function __construct(private \Closure $onQuota) {
+				parent::__construct();
+			}
+
+			public function save($name, $data, $expire = self::expireDaily) {
+				if (is_string($name) && str_starts_with($name, AccountApi::ADDRESS_PREFIX)) {
+					($this->onQuota)();
+				}
+
+				return parent::save($name, $data, $expire);
+			}
+		};
+		wire('users')->setCurrentUser($user);
+		$this->setCache(wire()->wire($replacement));
+		try {
+			AccountApi::requestEmailChange((object) ['email' => $this->address('change-overtaken-new'), 'password' => self::PASSWORD]);
+		} finally {
+			$this->setCache($cache);
+		}
+		$this->assertTrue($changed);
+		$token = $this->tokenFromMail(0, '/konto/email-bestaetigen');
+		wire('users')->setCurrentUser(wire('users')->getGuestUser());
+
+		$this->assertApiError(400, 'token_invalid', $this->catchApiException(fn () => AccountApi::confirmEmailChange((object) ['token' => $token])));
+		$this->assertSame($old, $this->reload($user)->email);
+	}
+
+	/**
+	 * @return array<string, array{string}>
+	 */
+	public static function passwordChecks(): array {
+		return [
+			'e-mail change' => ['requestEmailChange'],
+			'password change' => ['changePassword'],
+			'deletion' => ['deleteAccount'],
+		];
+	}
+
+	#[DataProvider('passwordChecks')]
+	public function testAPasswordChangedByAnotherRequestCountsAtOnce(string $method): void {
+		$user = $this->newUser('overtaken', 'app-user');
+		// The account of this request was loaded with its old password.
+		$this->assertTrue($user->pass->matches(self::PASSWORD));
+		$this->setPasswordElsewhere($user);
+		wire('users')->setCurrentUser($user);
+
+		$error = $this->catchApiException(fn () => AccountApi::$method((object) [
+			'email' => $this->address('overtaken-new'),
+			'current_password' => self::PASSWORD,
+			'password' => $method === 'changePassword' ? 'another-password-123' : self::PASSWORD,
+		]));
+
+		$this->assertApiError(403, 'wrong_password', $error);
+		$this->assertSame([], $this->mails);
+		$this->assertTrue($this->reload($user)->pass->matches(self::NEW_PASSWORD));
+	}
+
 	public function testEmailChangeNeedsTheRightPassword(): void {
 		$user = $this->newUser('change-wrong', 'app-user');
 		wire('users')->setCurrentUser($user);
@@ -608,8 +833,37 @@ final class AccountManagementTest extends TestCase {
 		return [
 			'nothing' => [[], ['email' => 'required', 'password' => 'required']],
 			'invalid address' => [['email' => 'no-address', 'password' => self::PASSWORD], ['email' => 'invalid_email']],
+			'quoted name' => [['email' => '"a b"@example.com', 'password' => self::PASSWORD], ['email' => 'invalid_email']],
+			'another address inside' => [['email' => '"1<other@example.com>"@example.org', 'password' => self::PASSWORD], ['email' => 'invalid_email']],
 			'own address' => [['email' => 'own', 'password' => self::PASSWORD], ['email' => 'same_email']],
 		];
+	}
+
+	/**
+	 * Every address that is accepted is read by WireMail as exactly this address.
+	 */
+	public function testAcceptedAddressesArePlainAddresses(): void {
+		$sanitize = new \ReflectionMethod(AccountApi::class, 'sanitizeEmail');
+		$plain = [
+			'erika@example.com', 'Erika.Muster@Example.com', 'erika+tag@example.com', 'erika_muster@my-example.com',
+			"o'neil@example.com", 'a-b@mail.example.co.uk', 'erika@xn--mller-kva.example', '1@example.com', 'a!#$%&*/=?^`{|}~b@example.com',
+		];
+		foreach ($plain as $address) {
+			$this->assertSame(strtolower($address), $sanitize->invoke(null, ' ' . $address . ' '), $address);
+			$mail = wire()->wire(new \ProcessWire\WireMail());
+			$mail->to($address);
+			$this->assertSame([strtolower($address)], array_map('strtolower', array_values($mail->to)), $address);
+		}
+
+		$characters = ['"', '<', '>', ',', ';', '(', ')', '\\', '[', ']', ' ', "\t", "\r", "\n", "\0", "\x7F", "\u{A0}", "\u{85}", "\u{200B}", "\u{2028}", "\u{3000}", "\u{FEFF}", "\xFF"];
+		foreach ($characters as $character) {
+			foreach (['a' . $character . 'b@example.com', '"a' . $character . 'b"@example.com', '"a\\' . $character . 'b"@example.com', 'a@exa' . $character . 'mple.com'] as $address) {
+				$this->assertSame('', $sanitize->invoke(null, $address), bin2hex($address));
+			}
+		}
+		foreach (['"erika"@example.com', '"1<other@example.com>"@example.org', '"<other@example.com>"@example.org', 'erika@[192.0.2.1]', '"a,b@example.com"@example.org', 'erika(note)@example.com'] as $address) {
+			$this->assertSame('', $sanitize->invoke(null, $address), $address);
+		}
 	}
 
 	#[DataProvider('invalidEmailChanges')]
@@ -671,7 +925,7 @@ final class AccountManagementTest extends TestCase {
 		$user = $this->newUser('change-lock', 'app-user');
 		$new = $this->address('change-lock-new');
 		$token = MfAuth::issueToken(MfAuth::TOKEN_EMAIL_CHANGE, ['user' => (int) $user->id, 'email' => $new, 'fp' => MfAuth::accountFingerprint($user)], MfAuth::EMAIL_CHANGE_TTL);
-		$this->setStatic(MfAuth::class, 'emailLockTimeout', 1);
+		$this->setStatic(MfAuth::class, 'lockTimeout', 1);
 		$other = $this->otherConnection();
 		try {
 			$this->assertSame(1, $this->takeLock($other, MfAuth::emailLockName(strtoupper($new))), 'Another request holds the lock of the address.');
@@ -685,7 +939,7 @@ final class AccountManagementTest extends TestCase {
 			$this->assertSame($new, $this->reload($user)->email);
 			$this->assertSame(1, $this->takeLock($other, MfAuth::emailLockName($new)), 'The confirmation released the lock.');
 		} finally {
-			$this->setStatic(MfAuth::class, 'emailLockTimeout', 10);
+			$this->setStatic(MfAuth::class, 'lockTimeout', 10);
 			$other = null;
 		}
 	}
@@ -694,7 +948,7 @@ final class AccountManagementTest extends TestCase {
 		$email = $this->address('registration-lock');
 		$token = MfAuth::saveRegistration(['email' => $email, 'first_name' => 'Testperson', 'last_name' => self::PREFIX . 'name']);
 		$create = new \ReflectionMethod(AccountApi::class, 'createAccountOfRegistration');
-		$this->setStatic(MfAuth::class, 'emailLockTimeout', 1);
+		$this->setStatic(MfAuth::class, 'lockTimeout', 1);
 		$other = $this->otherConnection();
 		try {
 			$this->assertSame(1, $this->takeLock($other, MfAuth::emailLockName($email)));
@@ -709,7 +963,7 @@ final class AccountManagementTest extends TestCase {
 			$this->assertSame((int) $account->id, MfAuth::findUserIdByEmail($email));
 			$this->assertSame(1, $this->takeLock($other, MfAuth::emailLockName($email)), 'The registration released the lock.');
 		} finally {
-			$this->setStatic(MfAuth::class, 'emailLockTimeout', 10);
+			$this->setStatic(MfAuth::class, 'lockTimeout', 10);
 			$other = null;
 			$query = wire('database')->prepare('DELETE FROM `' . MfAuth::tableRegistrations . '` WHERE `email`=:email');
 			$query->execute([':email' => MfAuth::normalizeEmail($email)]);
@@ -777,6 +1031,141 @@ final class AccountManagementTest extends TestCase {
 		$this->assertTrue($this->reload($user)->pass->matches(self::PASSWORD));
 	}
 
+	public function testAPasswordChangeAndAResetNeedTheLockOfTheAccountAndReleaseIt(): void {
+		$user = $this->newUser('pwchange-lock', 'app-user');
+		$token = $this->resetToken($user);
+		$user = $this->reload($user);
+		$id = (int) $user->id;
+		$change = fn () => AccountApi::changePassword((object) ['current_password' => self::PASSWORD, 'password' => self::NEW_PASSWORD]);
+		$reset = fn () => AccountApi::passwordReset((object) ['token' => $token, 'password' => 'another-password-123']);
+		$this->setStatic(MfAuth::class, 'lockTimeout', 1);
+		$other = $this->otherConnection();
+		try {
+			$this->assertSame(1, $this->takeLock($other, MfAuth::accountLockName($id)), 'Another request holds the lock of the account.');
+
+			wire('users')->setCurrentUser($user);
+			$this->assertApiError(429, 'too_many_requests', $this->catchApiException($change));
+			wire('users')->setCurrentUser(wire('users')->getGuestUser());
+			$this->assertApiError(400, 'token_invalid', $this->catchApiException($reset));
+			$this->assertTrue($this->reload($user)->pass->matches(self::PASSWORD));
+			$this->assertSame(1, $this->countTokens($token), 'The link is not used up while the account is locked.');
+
+			$other->query('SELECT RELEASE_LOCK(' . $other->quote(MfAuth::accountLockName($id)) . ')');
+			$this->assertSame(['success' => true], $reset());
+			$this->assertSame(1, $this->takeLock($other, MfAuth::accountLockName($id)), 'The reset released the lock.');
+			$other->query('SELECT RELEASE_LOCK(' . $other->quote(MfAuth::accountLockName($id)) . ')');
+			wire('users')->setCurrentUser($this->reload($user));
+			$this->assertApiError(403, 'wrong_password', $this->catchApiException($change));
+			$this->assertSame(1, $this->takeLock($other, MfAuth::accountLockName($id)), 'A refused change released the lock.');
+		} finally {
+			$this->setStatic(MfAuth::class, 'lockTimeout', 10);
+			$other = null;
+		}
+	}
+
+	public function testTheLockOfTheAccountIsReleasedAfterAnError(): void {
+		$user = $this->newUser('pwchange-error', 'app-user');
+		$token = $this->resetToken($user);
+		$user = $this->reload($user);
+		$id = (int) $user->id;
+		$other = $this->otherConnection();
+		$fail = true;
+		$this->hookIds[] = wire()->addHookBefore('Pages::saveFieldReady', function (HookEvent $event) use ($id, &$fail): void {
+			if ($fail && (int) $event->arguments(0)->id === $id) {
+				throw new \RuntimeException('Saving failed.');
+			}
+		});
+		$requests = [
+			'change' => fn () => AccountApi::changePassword((object) ['current_password' => self::PASSWORD, 'password' => self::NEW_PASSWORD]),
+			'reset' => fn () => AccountApi::passwordReset((object) ['token' => $token, 'password' => self::NEW_PASSWORD]),
+		];
+
+		foreach ($requests as $name => $request) {
+			wire('users')->setCurrentUser($name === 'change' ? $this->reload($user) : wire('users')->getGuestUser());
+			$error = null;
+			try {
+				$request();
+			} catch (\Throwable $e) {
+				$error = $e;
+			}
+
+			$this->assertNotNull($error, $name);
+			$this->assertStringContainsString('Saving failed.', $error->getMessage() . ($error->getPrevious()?->getMessage() ?? ''), $name);
+			$this->assertSame(1, $this->takeLock($other, MfAuth::accountLockName($id)), $name . ': the lock is free again.');
+			$other->query('SELECT RELEASE_LOCK(' . $other->quote(MfAuth::accountLockName($id)) . ')');
+			$this->assertTrue($this->reload($user)->pass->matches(self::PASSWORD), $name);
+		}
+
+		$fail = false;
+		wire('users')->setCurrentUser($this->reload($user));
+		$this->assertArrayHasKey('refresh_token', $requests['change']());
+		$this->assertTrue($this->reload($user)->pass->matches(self::NEW_PASSWORD));
+	}
+
+	/**
+	 * @return array<string, array{string, string}>
+	 */
+	public static function overtakenLogins(): array {
+		return [
+			'app, changed after the password was checked' => ['app', 'Session::authenticate'],
+			'app, changed before the token is created' => ['app', 'Session::login'],
+			'admin' => ['admin', 'Session::authenticate'],
+		];
+	}
+
+	/**
+	 * Another request saves a new password right after the given method: the login fails like one with a wrong
+	 * password and leaves no token. If the change came before the login was complete, no session is left either; a
+	 * later one ends the session through its number (MfAuth::revokeLogins()).
+	 */
+	#[DataProvider('overtakenLogins')]
+	public function testALoginFailsIfItsPasswordWasChangedMeanwhile(string $origin, string $method): void {
+		$user = $this->newUser('login-overtaken', $origin === 'admin' ? 'redakteur' : 'app-user');
+		$session = wire('session');
+		$changed = false;
+		$this->hookIds[] = wire()->addHookAfter($method, function (HookEvent $event) use ($user, &$changed): void {
+			if ($event->return && !$changed) {
+				$changed = true;
+				$this->setPasswordElsewhere($user);
+			}
+		});
+		wire('users')->setCurrentUser(wire('users')->getGuestUser());
+
+		if ($origin === 'app') {
+			$error = $this->catchApiException(fn () => $this->newAuth()->doLogin((object) ['username' => $user->name, 'password' => self::PASSWORD]));
+			$this->assertApiError(401, 'login_not_successful', $error);
+		} else {
+			$this->assertNull($session->login($user->name, self::PASSWORD));
+		}
+
+		$this->assertTrue($changed);
+		$this->assertSame(0, $this->countApptokens($user));
+		if ($method === 'Session::authenticate') {
+			$this->assertNotSame((int) $user->id, (int) $session->get('_user', 'id'), 'No session is logged in.');
+			$this->assertTrue(wire('user')->isGuest());
+		}
+		$this->assertContains('Login of account ' . $user->id . ' refused: the password was changed meanwhile.', $this->logLines);
+		// The next login works, and only its own token is left:
+		wire('pages')->uncacheAll();
+		$device = $this->login($user, self::NEW_PASSWORD);
+		$this->assertSame((int) $user->id, (int) $session->get('_user', 'id'));
+		$this->assertTrue($this->refreshWorks($device['refresh']));
+	}
+
+	/**
+	 * Logins without a password, e.g. right after a registration, do not depend on the password at all.
+	 */
+	public function testALoginWithoutAPasswordIsNotComparedWithTheStoredOne(): void {
+		$user = $this->reload($this->newUser('login-forced', 'app-user'));
+		$this->assertTrue($user->pass->matches(self::PASSWORD));
+		$this->setPasswordElsewhere($user);
+
+		$this->assertSame($user, wire('session')->forceLogin($user));
+
+		$this->assertSame((int) $user->id, (int) wire('session')->get('_user', 'id'));
+		$this->assertSame((int) $user->id, (int) wire('user')->id);
+	}
+
 	public function testPasswordChangeNeedsTheCurrentPassword(): void {
 		$user = $this->newUser('pwchange-wrong', 'app-user');
 		$device = $this->login($user);
@@ -795,6 +1184,7 @@ final class AccountManagementTest extends TestCase {
 		return [
 			'nothing' => [[], ['current_password' => 'required', 'password' => 'required']],
 			'short new password' => [['current_password' => self::PASSWORD, 'password' => '123456789'], ['password' => 'password_too_short']],
+			'new password with a space at the end' => [['current_password' => self::PASSWORD, 'password' => self::NEW_PASSWORD . ' '], ['password' => 'password_edge_spaces']],
 			'wrong current password and short new password' => [['current_password' => 'wrong', 'password' => 'short'], ['password' => 'password_too_short']],
 		];
 	}
@@ -1102,6 +1492,17 @@ final class AccountManagementTest extends TestCase {
 	}
 
 	/**
+	 * Sets the new password like a request in another process does: account objects of this process keep the old one.
+	 */
+	private function setPasswordElsewhere(User $user): void {
+		$password = wire()->wire(new \ProcessWire\Password());
+		$password->pass = self::NEW_PASSWORD;
+		$query = wire('database')->prepare('UPDATE `' . wire('fields')->get('pass')->getTable() . '` SET `data`=:hash, `salt`=:salt WHERE `pages_id`=:id');
+		$query->execute([':hash' => $password->hash, ':salt' => $password->salt, ':id' => (int) $user->id]);
+		$this->assertSame(1, $query->rowCount());
+	}
+
+	/**
 	 * A reset link for an account, issued by the route.
 	 */
 	private function resetToken(User $user): string {
@@ -1322,6 +1723,15 @@ final class AccountManagementTest extends TestCase {
 	private function setStatic(string $class, string $property, mixed $value): void {
 		$reflection = new \ReflectionProperty($class, $property);
 		$reflection->setValue(null, $value);
+	}
+
+	/**
+	 * Replaces the locked API variable $cache in this process.
+	 */
+	private function setCache(\ProcessWire\WireCache $cache): void {
+		$fuel = $this->getProtected(wire(), 'fuel');
+		$this->setProtected($fuel, 'data', ['cache' => $cache] + $this->getProtected($fuel, 'data'));
+		$this->assertSame($cache, wire('cache'));
 	}
 
 	private function newAuth(): Auth {

@@ -9,10 +9,14 @@ namespace ProcessWire;
  * - Single-use tokens (`issueToken()`, `consumeToken()`) are stored as SHA-256 hashes only, never in plain text.
  * - Expired registrations and tokens are removed hourly by LazyCron.
  * - Saving a user whose e-mail address (case and surrounding spaces ignored) belongs to another user is rejected.
- * - Every login (AppApi tokens) of an account ends when its password changes, when it is saved unpublished or with a
- *   role of $config->loginDisabledRoles, and when it is deleted, wherever this happens (admin, API, scripts).
+ * - Every login (AppApi tokens and PHP sessions, the admin included) of an account ends when its password changes, when
+ *   it is saved unpublished or with a role of $config->loginDisabledRoles, and when it is deleted, wherever this happens
+ *   (admin, API, scripts), and with revokeLogins(). Only the session in which a password is changed goes on.
  *   Status changes without hooks ($pages->addStatus(), saves with noHooks) are not seen; AppApi still refuses the
  *   tokens of such accounts while they are inactive.
+ * - Sessions end by a number per account (`mfauth_sessions`): a login stores it in the session, revokeLogins() counts it
+ *   up, and init() logs out a session with another number. A missing number counts as 0, so sessions from before the
+ *   table existed stay valid until the logins of their account are ended.
  * - Account mails link only to the frontend base URL of the SeoMaestro configuration, never to the host of the
  *   request; without it no account mail is sent. `$config->mfAuthDisableAccountMails = true` (per server, for test
  *   systems) switches account mails off.
@@ -23,6 +27,7 @@ class MfAuth extends WireData implements Module {
 	const tableRegistrations = 'mfauth_registrations';
 	const tablePasswordForgot = 'mfauth_password_forgot';
 	const tableTokens = 'mfauth_tokens';
+	const tableSessions = 'mfauth_sessions';
 
 	/** Lifetime of a registration and its confirmation link in seconds. */
 	const REGISTRATION_TTL = 86400;
@@ -55,14 +60,14 @@ class MfAuth extends WireData implements Module {
 	/** @var array<int, true> IDs of accounts whose password is being saved */
 	protected static $passwordChanges = [];
 
-	/** Seconds to wait for the lock of an e-mail address (lockEmail()). */
-	protected static $emailLockTimeout = 10;
+	/** Seconds to wait for the lock of an e-mail address or an account (lockEmail(), lockAccount()). */
+	protected static $lockTimeout = 10;
 
 	public static function getModuleInfo() {
 		return [
 			'title' => 'MF Auth',
 			'summary' => 'Settings for the app login and self-registration',
-			'version' => '1.2.0',
+			'version' => '1.3.0',
 			'author' => 'Sebastian Schendel',
 			'icon' => 'user-plus',
 			'requires' => [
@@ -83,6 +88,10 @@ class MfAuth extends WireData implements Module {
 		$this->addHookAfter('Pages::statusChangeReady', $this, 'hookAccountStatusChange');
 		$this->addHookAfter('Pages::deleted', $this, 'hookAccountDeleted');
 		$this->addHookAfter('LazyCron::everyHour', $this, 'hookCleanup');
+		$this->addHookAfter('Session::loginSuccess', $this, 'hookLoginSuccess');
+		$this->addHookAfter('Session::login', $this, 'hookLogin');
+		$this->addHookAfter('Auth::createRefreshToken', $this, 'hookRefreshTokenCreated');
+		$this->endOutdatedSession();
 	}
 
 	public function ___install() {
@@ -169,6 +178,12 @@ class MfAuth extends WireData implements Module {
 			UNIQUE KEY `token_hash` (`token_hash`),
 			KEY `expires` (`expires`)
 			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci AUTO_INCREMENT=1');
+
+		$database->exec('CREATE TABLE IF NOT EXISTS `' . self::tableSessions . '` (
+			`user_id` int(10) unsigned NOT NULL,
+			`generation` int(10) unsigned NOT NULL,
+			PRIMARY KEY (`user_id`)
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci');
 
 		$database->exec('CREATE TABLE IF NOT EXISTS `' . self::tablePasswordForgot . '` (
 			`id` int(11) NOT NULL AUTO_INCREMENT,
@@ -507,6 +522,23 @@ class MfAuth extends WireData implements Module {
 		return hash_hmac('sha256', implode("\n", $values), $key !== '' ? $key : self::class);
 	}
 
+	/**
+	 * The stored password of an account, read from the database: another request may have changed it since the account
+	 * was loaded.
+	 */
+	public static function storedPassword(User $u): Password {
+		$password = wire()->wire(new Password());
+		$query = wire('database')->prepare('SELECT `data`, `salt` FROM `' . wire('fields')->get('pass')->getTable() . '` WHERE `pages_id`=:id');
+		$query->execute([':id' => (int) $u->id]);
+		$row = $query->fetch(\PDO::FETCH_ASSOC);
+		if (is_array($row)) {
+			$password->hash = (string) $row['data'];
+			$password->salt = (string) $row['salt'];
+		}
+
+		return $password;
+	}
+
 	protected static function isUserPage(Page $page): bool {
 		return in_array((int) $page->template->id, array_map('intval', (array) wire('config')->userTemplateIDs), true);
 	}
@@ -542,6 +574,7 @@ class MfAuth extends WireData implements Module {
 
 		if ($passwordChanged) {
 			$this->revokeLogins($id, 'password changed');
+			$this->keepCurrentSession($id);
 		} elseif (!self::isActiveAccount($page)) {
 			$this->revokeLogins($id, 'account inactive');
 		}
@@ -581,21 +614,21 @@ class MfAuth extends WireData implements Module {
 		}
 		try {
 			$this->revokeLogins((int) $page->id, 'account deleted');
+			self::forgetSessionGeneration((int) $page->id);
 		} catch (\Throwable $e) {
 			wire('log')->save(self::logName, 'Logins of deleted account ' . (int) $page->id . ' could not be ended (' . get_class($e) . ').');
 		}
 	}
 
 	/**
-	 * Revokes every AppApi token of an account and returns their number. A failure is logged and thrown, so it does
-	 * not go unnoticed. Hookable, e.g. to end logins of other systems as well.
+	 * Ends every login of an account: revokes its AppApi tokens and ends its PHP sessions, the one of this request
+	 * included. Returns the number of revoked tokens. A failure is logged and thrown, so it does not go unnoticed.
+	 * Hookable, e.g. to end logins of other systems as well.
 	 */
 	public function ___revokeLogins(int $userId, string $reason): int {
-		if (!class_exists(Auth::class, false)) {
-			return 0;
-		}
 		try {
-			$count = Auth::revokeAllTokens($userId);
+			$count = class_exists(Auth::class, false) ? Auth::revokeAllTokens($userId) : 0;
+			self::endSessions($userId);
 		} catch (\Throwable $e) {
 			wire('log')->save(self::logName, 'Logins of account ' . $userId . ' could not be ended (' . $reason . ', ' . get_class($e) . ').');
 			throw $e;
@@ -607,24 +640,187 @@ class MfAuth extends WireData implements Module {
 		return $count;
 	}
 
+	// ---- Sessions ----------------------------------------------------------------------------------------------
+
+	/**
+	 * Logs out the PHP session of this request if the logins of its account were ended since it logged in. Runs in
+	 * init(), before ProcessWire resolves the requested page or file: ProcessWire checks the session itself while it
+	 * starts, before any module can hook into it. Costs one query by primary key per request of a logged-in session,
+	 * nothing for guests.
+	 */
+	protected function endOutdatedSession(): void {
+		$session = $this->wire('session');
+		$userId = (int) $session->get('_user', 'id');
+		if ($userId < 1) {
+			return;
+		}
+		$generation = self::sessionGeneration($userId);
+		if ($generation !== null && $generation !== (int) $session->getFor(self::class, 'generation')) {
+			$session->logout();
+		}
+	}
+
+	/**
+	 * Notes in the session of a login how often the logins of its account were ended before.
+	 */
+	public function hookLoginSuccess(HookEvent $event) {
+		$user = $event->arguments(0);
+		$this->wire('session')->setFor(self::class, 'generation', (int) self::sessionGeneration((int) $user->id));
+	}
+
+	/**
+	 * A login only succeeds if the password that was checked is still the stored one: otherwise its session ends and
+	 * the caller gets the answer of a failed login. Compared after hookLoginSuccess() noted the number, so a password
+	 * that is saved later ends the session with all others. Logins without a password (Session::forceLogin()) are left
+	 * alone.
+	 */
+	public function hookLogin(HookEvent $event) {
+		$user = $event->return;
+		if (!$user instanceof User || $event->arguments(2) === true || self::isPasswordCurrent($user)) {
+			return;
+		}
+
+		$this->wire('session')->logout();
+		$this->logOvertakenLogin($user);
+		$event->return = null;
+	}
+
+	/**
+	 * Lets the session of this request go on after its logins were ended, if it was up to date before.
+	 */
+	protected function keepCurrentSession(int $userId): void {
+		$session = $this->wire('session');
+		if ((int) $session->get('_user', 'id') !== $userId) {
+			return;
+		}
+		$generation = self::sessionGeneration($userId);
+		if ($generation !== null && (int) $session->getFor(self::class, 'generation') === $generation - 1) {
+			$session->setFor(self::class, 'generation', $generation);
+		}
+	}
+
+	/**
+	 * How often the logins of an account were ended; null while the table does not exist (before Modules > Refresh).
+	 */
+	protected static function sessionGeneration(int $userId): ?int {
+		try {
+			$query = wire('database')->prepare('SELECT `generation` FROM `' . self::tableSessions . '` WHERE `user_id`=:id');
+			$query->execute([':id' => $userId]);
+
+			return (int) $query->fetchColumn();
+		} catch (\PDOException $e) {
+			self::ignoreMissingTable($e);
+
+			return null;
+		}
+	}
+
+	/**
+	 * Ends every PHP session of an account: sessions with a lower number are logged out by their next request.
+	 */
+	protected static function endSessions(int $userId): void {
+		try {
+			$query = wire('database')->prepare('INSERT INTO `' . self::tableSessions . '` (`user_id`, `generation`) VALUES (:id, 1) ON DUPLICATE KEY UPDATE `generation`=`generation`+1');
+			$query->execute([':id' => $userId]);
+		} catch (\PDOException $e) {
+			self::ignoreMissingTable($e);
+			wire('log')->save(self::logName, 'Sessions of account ' . $userId . ' could not be ended; refresh the modules to upgrade MfAuth.');
+		}
+	}
+
+	protected static function forgetSessionGeneration(int $userId): void {
+		try {
+			$query = wire('database')->prepare('DELETE FROM `' . self::tableSessions . '` WHERE `user_id`=:id');
+			$query->execute([':id' => $userId]);
+		} catch (\PDOException $e) {
+			self::ignoreMissingTable($e);
+		}
+	}
+
+	/**
+	 * Throws every database error except the one of a missing table (SQLSTATE 42S02).
+	 */
+	protected static function ignoreMissingTable(\PDOException $e): void {
+		if ((string) $e->getCode() !== '42S02') {
+			throw $e;
+		}
+	}
+
+	/**
+	 * Refuses the refresh token of a login whose password was changed after it was checked: removes the token and
+	 * answers like a failed login. A change that is saved later finds the token and ends it.
+	 */
+	public function hookRefreshTokenCreated(HookEvent $event) {
+		$user = $this->wire('user');
+		if (self::isPasswordCurrent($user)) {
+			return;
+		}
+
+		$payload = json_decode((string) base64_decode(strtr(explode('.', (string) $event->return)[1] ?? '', '-_', '+/')), true);
+		$query = $this->wire('database')->prepare('DELETE FROM `' . AppApi::tableApptokens . '` WHERE `token_id`=:token AND `user_id`=:user');
+		$query->execute([':token' => (string) ($payload['jti'] ?? ''), ':user' => (int) $user->id]);
+		$this->logOvertakenLogin($user);
+
+		throw new AuthException('Login not successful', 401, ['errorcode' => 'login_not_successful']);
+	}
+
+	/**
+	 * Whether the password of a loaded account is still the stored one.
+	 */
+	protected static function isPasswordCurrent(User $user): bool {
+		$password = $user->getUnformatted('pass');
+
+		return $password instanceof Password && hash_equals((string) self::storedPassword($user)->hash, (string) $password->hash);
+	}
+
+	protected function logOvertakenLogin(User $user): void {
+		$this->wire('log')->save(self::logName, 'Login of account ' . (int) $user->id . ' refused: the password was changed meanwhile.');
+	}
+
+	// ---- Locks -------------------------------------------------------------------------------------------------
+
 	/**
 	 * Takes the lock of an e-mail address (normalized, per database), so checking that the address is free and saving
 	 * it cannot interleave with another request for the same address. Waits up to 10 seconds; false if the lock could
 	 * not be had. Release it with unlockEmail().
 	 */
 	public static function lockEmail(string $email): bool {
+		return self::lock(self::emailLockName($email));
+	}
+
+	public static function unlockEmail(string $email): void {
+		self::unlock(self::emailLockName($email));
+	}
+
+	/**
+	 * Takes the lock of an account, so checking its password or link and saving a new password cannot interleave with
+	 * another request that does the same. Waits like lockEmail(). Release it with unlockAccount().
+	 */
+	public static function lockAccount(int $userId): bool {
+		return self::lock(self::accountLockName($userId));
+	}
+
+	public static function unlockAccount(int $userId): void {
+		self::unlock(self::accountLockName($userId));
+	}
+
+	public static function accountLockName(int $userId): string {
+		return 'mfauth-account-' . md5(wire('config')->dbName . '|' . $userId);
+	}
+
+	protected static function lock(string $name): bool {
 		$query = wire('database')->prepare('SELECT GET_LOCK(:name, :timeout)');
-		$query->execute(['name' => self::emailLockName($email), 'timeout' => self::$emailLockTimeout]);
+		$query->execute(['name' => $name, 'timeout' => self::$lockTimeout]);
 		$locked = (int) $query->fetchColumn() === 1;
 		$query->closeCursor();
 
 		return $locked;
 	}
 
-	public static function unlockEmail(string $email): void {
+	protected static function unlock(string $name): void {
 		try {
 			$query = wire('database')->prepare('SELECT RELEASE_LOCK(:name)');
-			$query->execute(['name' => self::emailLockName($email)]);
+			$query->execute(['name' => $name]);
 			$query->closeCursor();
 		} catch (\Throwable $e) {
 			// The database releases named locks when the connection closes.
