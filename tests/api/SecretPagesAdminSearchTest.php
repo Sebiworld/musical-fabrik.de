@@ -100,7 +100,8 @@ final class SecretPagesAdminSearchTest extends ApiTestCase {
 			Fixtures::storePageReference(self::$p['public'], self::$p[$state]);
 			[$first, $second] = [$this->fill($matching, $state), $this->fill($other, $state)];
 
-			self::assertSame($this->preview('editor', $second), $this->preview('editor', $first), 'preview, editor, ' . $state);
+			$this->assertNoPreview('editor', $first);
+			$this->assertNoPreview('editor', $second);
 			self::assertSame($this->lister('editor', $second), $this->lister('editor', $first), 'Lister, editor, ' . $state);
 		}
 
@@ -193,16 +194,30 @@ final class SecretPagesAdminSearchTest extends ApiTestCase {
 				'tag' => 'template=tag, title="' . Fixtures::SECRET_PROJECT_TITLES['public'] . '"',
 			];
 			foreach ($conditions as $label => $condition) {
-				self::assertSame(1, $this->preview($who, $condition), $who . ', preview, ' . $label);
+				if ($who === 'superuser') {
+					self::assertSame(1, $this->preview($who, $condition), $who . ', preview, ' . $label);
+				} else {
+					$this->assertNoPreview($who, $condition);
+				}
+				$found = match ($label) {
+					// For these users the Lister leaves out unpublished pages, the page tree has their own ones.
+					'unpublished article', 'unpublished article by status' => $who === 'superuser' ? [$article->id] : [],
+					'tag' => [wire('pages')->get($condition . ', include=all')->id],
+					default => [self::$p['public']->id],
+				};
+				self::assertSame($found, $this->lister($who, $condition), $who . ', Lister, ' . $label);
 			}
+			$article->createdUser = wire('users')->get('name=' . self::USER_PREFIX . $who);
+			wire('pages')->save($article, ['quiet' => true]);
+			$children = json_decode(self::$clients[$who]->request('/redaktion/page/list/?id=' . $article->parent->id . '&render=JSON&start=0', ['X-Requested-With: XMLHttpRequest'])['raw'], true)['children'] ?? [];
+			self::assertContains($article->id, array_column($children, 'id'), $who . ', page tree, own unpublished article');
 			self::assertSame([self::$p['public_portrait']->id], $this->lister($who, 'template=portrait, name=' . self::$p['public_portrait']->name), $who . ', Lister, portrait');
-			self::assertSame([self::$p['public']->id], $this->lister($who, $conditions['reference']), $who . ', Lister, reference');
 		}
 
-		self::assertSame(1, $this->preview('editor', 'template=project, name^=' . $name . ', include=all'), 'editor');
-		self::assertSame(2, $this->preview('previewer', 'template=project, name^=' . $name . ', include=all, status<2048'), 'previewer');
-		self::assertSame(3, $this->preview('previewer', 'template=project, name^=' . $name . ', include=all'), 'previewer, all');
-		self::assertSame(3, $this->preview('superuser', 'template=project, name^=' . $name . ', include=all'), 'superuser');
+		$projects = 'template=project, name^=' . $name . ', include=all';
+		self::assertSame([self::$p['public']->id], $this->lister('editor', $projects), 'editor');
+		self::assertEqualsCanonicalizing([self::$p['public']->id, self::$p['not_released']->id], $this->lister('previewer', $projects), 'previewer');
+		self::assertSame(3, $this->preview('superuser', $projects), 'superuser');
 		self::assertSame([$article->id], $this->lister('superuser', $conditions['unpublished article']), 'superuser, Lister, unpublished article');
 		self::assertCount(3, $this->lister('superuser', 'template=project, name^=' . $name . ', include=all'), 'superuser, Lister');
 	}
@@ -223,6 +238,17 @@ final class SecretPagesAdminSearchTest extends ApiTestCase {
 		];
 
 		return strtr($condition, $forUrl ? array_map(fn ($value) => rawurlencode((string) $value), $values) : $values);
+	}
+
+	/**
+	 * The preview counts pages for superusers only: other users get the same
+	 * answer without a number for every condition.
+	 */
+	private function assertNoPreview(string $who, string $condition): void {
+		$answer = $this->preview($who, $condition);
+		self::assertIsString($answer, $who . ', preview, ' . $condition);
+		self::assertDoesNotMatchRegularExpression('/\d/', $answer, $who . ', preview, ' . $condition);
+		self::assertSame($this->preview($who, 'id=99999999'), $answer, $who . ', preview, ' . $condition);
 	}
 
 	/**

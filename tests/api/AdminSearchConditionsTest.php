@@ -12,12 +12,12 @@ use Tests\Support\SiteClient;
 use function ProcessWire\wire;
 
 /**
- * Own conditions in the searches of the admin (preview of the filters, Lister,
- * page search) are about pages only, over HTTP: for everybody but superusers,
- * the answer depends neither on API variables or types of fields nor on the data
- * of an account. Pages can still be found by the name of their author, and
- * users who manage accounts find them by mail address. Creates its own pages
- * and users and removes them afterwards.
+ * Own conditions in the searches of the admin (Lister, page search) are about
+ * pages only, over HTTP: for everybody but superusers, the answer depends
+ * neither on API variables or types of fields nor on the data of an account.
+ * The preview of the filters counts pages for superusers only. Pages can still
+ * be found by their author, and users who manage accounts find accounts by mail
+ * address. Creates its own pages and users and removes them afterwards.
  */
 final class AdminSearchConditionsTest extends ApiTestCase {
 	private const USER_PREFIX = 'test-fixture-conditions-';
@@ -108,9 +108,9 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 	#[DataProvider('variables')]
 	public function testConditionsAreAboutPagesOnly(string $first, string $second): void {
 		foreach (['editor', 'previewer'] as $who) {
-			foreach (['preview', 'lister'] as $tool) {
-				self::assertSame($this->$tool($who, $this->fill($second)), $this->$tool($who, $this->fill($first)), $who . ', ' . $tool);
-			}
+			$this->assertNoPreview($who, $first);
+			$this->assertNoPreview($who, $second);
+			self::assertSame($this->lister($who, $this->fill($second)), $this->lister($who, $this->fill($first)), $who . ', Lister');
 			$names = ['.' => '-', '!=' => '!=', ', ' => '&'];
 			self::assertSame($this->pageSearch($who, strtr($this->fill($second), $names)), $this->pageSearch($who, strtr($this->fill($first), $names)), $who . ', page search');
 		}
@@ -139,6 +139,9 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 			'of a reference' => ['id={article}, authors.{type}%=x'],
 			'of a reference of a reference' => ['id={article}, authors.roles.{type}%=x'],
 			'of the parent' => ['id={article}, parent.{type}%=x'],
+			'in brackets, alternatives' => ['id={article}, authors=[({type}%=x), (id>0)]'],
+			'in brackets in brackets' => ['id={article}, parent=[children=[{type}%=x]]'],
+			'after a text with a word of the Lister' => ['id={article}, title="sort=a", name="{type}=x, b="'],
 			'order' => ['id={article}, sort={type}'],
 			'order, descending' => ['id={article}, sort=-{type}.data'],
 		];
@@ -161,8 +164,11 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 
 					return [
 						'preview' => str_replace($name, '{type}', (string) $this->preview($who, $filled)),
-						'Lister' => $this->lister($who, $filled),
-						'order of the Lister' => $this->lister($who, $this->fill('id={article}'), $name),
+						'Lister' => $this->listerText($who, $filled, 'name', $name),
+						'stored filters' => $this->listerText($who, null, 'name', $name),
+						'order of the Lister' => $this->listerText($who, 'template=article|project, limit=50', $name, $name),
+						'order of the Lister, descending' => $this->listerText($who, 'template=article|project, limit=50', "-$name.data", $name),
+						'stored order' => $this->listerText($who, 'template=article|project, limit=50', null, $name),
 						'page search' => $this->pageSearch($who, str_replace(', ', '&', $filled)),
 					];
 				};
@@ -178,12 +184,66 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 	}
 
 	/**
+	 * The filters of a bookmark are answered like filters of the user.
+	 */
+	public function testTypesOfFieldsInABookmarkAreNoConditions(): void {
+		$stored = Fixtures::storedModules();
+		$modules = fn (): array => array_column(Fixtures::storedModules()['modules'], 'class', 'id');
+		$before = $modules();
+		try {
+			$answers = [];
+			foreach (['nosuchfield', 'FieldtypeText', 'FieldtypeDecimal'] as $name) {
+				$settings = wire('modules')->getConfig('ProcessPageLister');
+				$settings['bookmarks']['_' . wire('pages')->get('/redaktion/page/lister/')->id] = [
+					1 => ['title' => 'Test Fixture', 'selector' => $this->fill("id={article}, $name%=x"), 'sort' => 'name', 'columns' => ['title']],
+					2 => ['title' => 'Test Fixture', 'selector' => 'template=article, limit=50', 'sort' => "-$name", 'columns' => ['title']],
+				];
+				wire('modules')->saveConfig('ProcessPageLister', $settings);
+				foreach ([1, 2] as $id) {
+					$page = self::$clients['editor']->request(self::LISTER_PATH . '?bookmark=' . $id);
+					self::assertSame(200, $page['status']);
+					self::assertStringContainsString('Test Fixture', $page['raw'], 'The bookmark is not active.');
+					$answers[$name][$id] = $this->listerText('editor', null, null, $name);
+				}
+				self::assertSame($before, $modules(), "$name, installed modules");
+			}
+			self::assertStringContainsString('{type}', $answers['nosuchfield'][1]);
+			self::assertSame($answers['nosuchfield'], $answers['FieldtypeText']);
+			self::assertSame($answers['nosuchfield'], $answers['FieldtypeDecimal']);
+		} finally {
+			Fixtures::restoreModules($stored);
+		}
+	}
+
+	/**
+	 * The name stays as the user wrote it, in the stored filters as well.
+	 */
+	public function testFiltersWithATypeOfFieldsStayAsWritten(): void {
+		$stored = Fixtures::storedModules();
+		try {
+			$condition = $this->fill('id={article}, FieldtypeText%=x, title%=unknownFieldtype');
+			$answer = $this->listerText('editor', $condition, 'FieldtypeText');
+			self::assertStringContainsString('FieldtypeText', $answer);
+			self::assertStringNotContainsString('unknownFieldtypeText', $answer);
+
+			$page = html_entity_decode(self::$clients['editor']->request(self::LISTER_PATH)['raw']);
+			self::assertStringContainsString('title%=unknownFieldtype', $page);
+			self::assertStringNotContainsString('unknownFieldtypeText', $page);
+		} finally {
+			Fixtures::restoreModules($stored);
+		}
+	}
+
+	/**
 	 * Control: superusers search by the type of a field as before.
 	 */
 	public function testSuperusersSearchByTheTypeOfAField(): void {
 		$condition = $this->fill('id={article}, FieldtypePage=' . self::$p['account']->id);
 		self::assertSame(1, $this->preview('superuser', $condition));
-		self::assertStringContainsString('FieldtypePage', (string) $this->preview('editor', $condition));
+		self::assertSame([self::$p['public_article']->id], $this->lister('superuser', $condition));
+		$this->assertNoPreview('editor', $condition);
+		self::assertSame([], $this->lister('editor', $condition));
+		self::assertStringContainsString('FieldtypePage', $this->listerText('editor', $condition, 'name'));
 	}
 
 	/**
@@ -213,8 +273,15 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 			self::assertFalse($this->findsAccount('manager', str_replace('mm', 'qq', $condition)), $condition);
 			self::assertFalse($this->findsAccount('editor', $condition), 'editor, ' . $condition);
 		}
-		self::assertSame(1, $this->preview('manager', $this->fill('id={article}, authors.email^=mmm')));
-		self::assertSame(0, $this->preview('editor', $this->fill('id={article}, authors.email^=mmm')));
+		// Accounts are no pages these users may view: only superusers find other
+		// pages by the data of an account.
+		$condition = $this->fill('id={article}, authors.email^=mmm');
+		foreach (['manager', 'editor'] as $who) {
+			$this->assertNoPreview($who, $condition);
+			self::assertSame([], $this->lister($who, $condition), $who);
+		}
+		self::assertSame(1, $this->preview('superuser', $condition));
+		self::assertSame([self::$p['public_article']->id], $this->lister('superuser', $condition));
 	}
 
 	/**
@@ -246,10 +313,14 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 		foreach ([0, 1] as $variant) {
 			$this->storeAccountData($variant);
 			foreach (['editor', 'previewer', 'superuser'] as $who) {
-				foreach ($conditions as $condition) {
-					$answers[$who][$variant]["preview: $condition"] = $this->preview($who, $this->fill($condition));
+				foreach ($conditions as $number => $condition) {
+					if ($who === 'superuser') {
+						$answers[$who][$variant]["preview: $condition"] = $this->preview($who, $this->fill($condition));
+					} elseif ($number % 10 === 0) {
+						$this->assertNoPreview($who, $condition);
+					}
 				}
-				foreach (array_slice($conditions, 0, 24) as $condition) {
+				foreach ($who === 'superuser' ? array_slice($conditions, 0, 24) : $conditions as $condition) {
 					$answers[$who][$variant]["Lister: $condition"] = $this->lister($who, $this->fill($condition));
 				}
 				foreach (['id={article}&authors-email^=mm', 'id={article}&authors-email=mmm@example.test', 'id={portrait}&user_accounts-email^=mm', 'id={article}&authors-nickname=mmm'] as $query) {
@@ -270,25 +341,33 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 		self::assertContains('order: -authors.email', $different('superuser'));
 	}
 
+	/**
+	 * Pages are found by their author. Data of the author, also the name, is a
+	 * condition about an account, which only superusers may view.
+	 */
 	public function testConditionsAboutTheAuthorOfAPageStay(): void {
+		$article = [self::$p['public_article']->id];
 		foreach (['editor', 'previewer', 'superuser'] as $who) {
 			$conditions = [
-				'authors=' . self::$p['account']->id,
-				'authors=' . self::$p['account']->name,
-				'authors.name^=' . self::$p['account']->name,
-				'authors.first_name=Conditions',
-				'authors.last_name%=Fixture',
-				'authors.count=1',
-				'authors!=""',
+				'authors=' . self::$p['account']->id => $article,
+				'authors=' . self::$p['account']->name => $article,
+				'authors.count=1' => $article,
+				'authors!=""' => $article,
+				'authors=99999999' => [],
 			];
-			foreach ($conditions as $condition) {
-				self::assertSame(1, $this->preview($who, $this->fill('id={article}, ' . $condition)), $who . ', ' . $condition);
-				self::assertSame([self::$p['public_article']->id], $this->lister($who, $this->fill('id={article}, ' . $condition)), $who . ', Lister, ' . $condition);
+			foreach (['authors.name^=' . self::$p['account']->name, 'authors.first_name=Conditions', 'authors.last_name%=Fixture'] as $condition) {
+				$conditions[$condition] = $who === 'superuser' ? $article : [];
 			}
-			self::assertSame(0, $this->preview($who, $this->fill('id={article}, authors=99999999')), $who);
+			foreach ($conditions as $condition => $found) {
+				$this->assertPreview($who, $this->fill('id={article}, ' . $condition), count($found));
+				self::assertSame($found, $this->lister($who, $this->fill('id={article}, ' . $condition)), $who . ', Lister, ' . $condition);
+			}
 			// A field that accounts and pages have
-			self::assertSame(1, $this->preview($who, 'id=' . self::$p['public']->id . ', short_description%="Conditions"'), $who . ', description of a project');
-			self::assertSame(0, $this->preview($who, 'id=' . self::$p['public']->id . ', short_description%="Something"'), $who . ', description of a project');
+			foreach (['Conditions' => [self::$p['public']->id], 'Something' => []] as $text => $found) {
+				$condition = 'id=' . self::$p['public']->id . ', short_description%="' . $text . '"';
+				$this->assertPreview($who, $condition, count($found));
+				self::assertSame($found, $this->lister($who, $condition), $who . ', description of a project, ' . $text);
+			}
 		}
 	}
 
@@ -337,6 +416,27 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 	}
 
 	/**
+	 * The preview counts pages for superusers and tells other users nothing.
+	 */
+	private function assertPreview(string $who, string $condition, int $count): void {
+		if ($who === 'superuser') {
+			self::assertSame($count, $this->preview($who, $condition), $who . ', preview, ' . $condition);
+		} else {
+			$this->assertNoPreview($who, $condition);
+		}
+	}
+
+	/**
+	 * The preview gives the same answer without a number for every condition.
+	 */
+	private function assertNoPreview(string $who, string $condition): void {
+		$answer = $this->preview($who, $this->fill($condition));
+		self::assertIsString($answer, $who . ', preview, ' . $condition);
+		self::assertDoesNotMatchRegularExpression('/\d/', $answer, $who . ', preview, ' . $condition);
+		self::assertSame($this->preview($who, 'id=99999999'), $answer, $who . ', preview, ' . $condition);
+	}
+
+	/**
 	 * Text of the preview: number of matches or an error, without names of the condition.
 	 */
 	private function preview(string $who, string $condition): int|string {
@@ -362,6 +462,23 @@ final class AdminSearchConditionsTest extends ApiTestCase {
 		preg_match_all('/id=[\'"]page(\d+)[\'"]/', $response['raw'], $ids);
 
 		return array_map('intval', array_values(array_unique($ids[1])));
+	}
+
+	/**
+	 * Whole answer of the Lister without the security token, with a placeholder
+	 * for a name. Without filters or order it uses the stored ones.
+	 */
+	private function listerText(string $who, ?string $condition, ?string $sort, string $name = ''): string {
+		$response = self::$clients[$who]->request(
+			self::LISTER_PATH,
+			self::AJAX,
+			http_build_query(['render_results' => 1, 'columns' => ['title', 'template'], 'reset_total' => 1] + ($condition === null ? [] : ['filters' => $condition]) + ($sort === null ? [] : ['sort' => $sort]))
+		);
+		self::assertSame(200, $response['status'], $who . ', ' . $condition);
+		self::assertStringContainsString('lister_headline', $response['raw'], $who . ', ' . $condition);
+		$text = (string) preg_replace("/<input[^>]*name='TOKEN[^>]*>/", '', $response['raw']);
+
+		return $name === '' ? $text : str_replace($name, '{type}', $text);
 	}
 
 	/**

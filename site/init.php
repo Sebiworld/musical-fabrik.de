@@ -337,6 +337,30 @@ foreach (['ProcessPageLister::getSelector', 'ProcessPageLister::findResults', 'I
 		$secretPages->endUserSearch();
 	});
 }
+// The Lister resolves types of fields while it prepares its stored conditions
+// and order, before PageFinder gets them. It works with unknown names meanwhile.
+$listerSession = [];
+$wire->addHookBefore('ProcessPageLister::getSelector', function (HookEvent $event) use ($secretPages, &$listerSession) {
+	$listerSession = [];
+	foreach (['selector', 'sort'] as $key) {
+		$value = (string) $event->object->sessionGet($key);
+		$masked = $secretPages->maskFieldTypes($value);
+		if ($masked !== $value) {
+			$listerSession[$key] = $value;
+			$event->object->sessionSet($key, $masked);
+		}
+	}
+});
+$wire->addHookAfter('ProcessPageLister::getSelector', function (HookEvent $event) use ($secretPages, &$listerSession) {
+	if (!$listerSession) {
+		return;
+	}
+	foreach ($listerSession as $key => $value) {
+		$event->object->sessionSet($key, $value);
+	}
+	$listerSession = [];
+	$event->return = $secretPages->restoreFieldTypes((string) $event->return);
+});
 $isPageSearch = function () use ($wire): bool {
 	return $wire->page && (string) $wire->page->get('process') === 'ProcessPageSearch';
 };

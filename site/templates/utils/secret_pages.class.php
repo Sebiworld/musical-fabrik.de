@@ -39,6 +39,9 @@ class SecretPages extends Wire {
 	 */
 	const FIND_MARKER = '/*secret-projects*/';
 
+	/** Prefix that turns the name of a type of fields into the name of an unknown field (maskFieldTypes()). */
+	const FIELD_TYPE_MASK = 'unknown';
+
 	/** @var int[]|null ids of the secret projects, null when not known yet */
 	protected $secretProjectIds = null;
 
@@ -499,6 +502,31 @@ class SecretPages extends Wire {
 		}
 
 		return '';
+	}
+
+	/**
+	 * Text of a condition or an order in which the names of types of fields are
+	 * names of unknown fields, for code that resolves types of fields before
+	 * PageFinder gets the conditions. Unchanged when the running search may use
+	 * them (isSearchableName()). restoreFieldTypes() is the way back.
+	 * @param string $text
+	 * @return string
+	 */
+	public function maskFieldTypes(string $text): string {
+		if ($this->isSearchableName('Fieldtype')) {
+			return $text;
+		}
+
+		return (string) preg_replace('/(?=Fieldtype)/i', self::FIELD_TYPE_MASK, $text);
+	}
+
+	/**
+	 * Undoes maskFieldTypes().
+	 * @param string $text
+	 * @return string
+	 */
+	public function restoreFieldTypes(string $text): string {
+		return (string) preg_replace('/' . self::FIELD_TYPE_MASK . '(?=Fieldtype)/i', '', $text);
 	}
 
 	/**
