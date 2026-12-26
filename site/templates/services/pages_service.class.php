@@ -38,7 +38,7 @@ class PagesService extends TwackComponent {
 			}
 
 			if (is_array($args['tags'])) {
-				$selector[] = ['tags', $args['tags']];
+				$selector[] = ['tags', $this->wire('secretPages')->withoutHiddenTagFilters($args['tags'])];
 			}
 		}
 

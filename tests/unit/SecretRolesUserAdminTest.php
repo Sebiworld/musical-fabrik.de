@@ -352,6 +352,119 @@ final class SecretRolesUserAdminTest extends TestCase {
 		self::assertNotContains($public->id, $secretPages->getSecretRoleIds());
 	}
 
+	/**
+	 * A search with conditions of the user leaves out secret projects. Which
+	 * roles belong to them stays known, also when this is asked again during
+	 * the search.
+	 */
+	public function testSecretRolesStayKnownDuringASearch(): void {
+		$secretPages = wire('secretPages');
+		$expected = $secretPages->getSecretRoleIds();
+		foreach (self::SECRET_STATES as $state) {
+			self::assertContains(self::role($state)->id, $expected, $state);
+		}
+
+		$this->asUser('manager');
+		$this->inAdmin();
+		$selector = 'template=project, id=' . self::$p['not_released']->id . ', include=all';
+		self::assertSame(1, wire('pages')->count($selector), 'before the search');
+		$secretPages->startUserSearch();
+		try {
+			self::assertSame(0, wire('pages')->count($selector), 'The search leaves out the project.');
+			$secretPages->clearCache();
+			wire('pages')->uncacheAll();
+			self::assertSame($expected, $secretPages->getSecretRoleIds());
+		} finally {
+			$secretPages->endUserSearch();
+			$secretPages->clearCache();
+		}
+	}
+
+	/**
+	 * ProcessWire reads roles and permissions by name while it checks the
+	 * access of a user: a permission that is not found counts as not
+	 * installed, and that can allow more. A search changes nothing about it.
+	 */
+	public function testASearchStillFindsRolesAndPermissions(): void {
+		$items = array_filter(self::$r, fn (Page $item) => in_array($item->template->name, ['role', 'permission'], true));
+		self::assertArrayHasKey('permission_loose', $items);
+		$secretPages = wire('secretPages');
+		$this->asUser('manager');
+		$this->inAdmin();
+		$secretPages->startUserSearch();
+		try {
+			foreach ($items as $key => $item) {
+				$type = $item instanceof Role ? 'roles' : 'permissions';
+				self::assertSame($item->id, wire($type)->get($item->name)->id, $key);
+			}
+			$all = [];
+			foreach (wire('permissions') as $permission) {
+				$all[] = $permission->id;
+			}
+			self::assertContains(self::$r['permission_loose']->id, $all, 'list of all permissions');
+		} finally {
+			$secretPages->endUserSearch();
+		}
+	}
+
+	public function testHiddenPermissionsAreKeptUntilARoleOrPermissionChanges(): void {
+		wire('users')->setCurrentUser(self::superuser());
+		$isHidden = fn (Page $permission): bool => in_array($permission->id, wire('secretPages')->getHiddenPermissionIds(), true);
+		foreach (self::SECRET_STATES as $state) {
+			self::assertTrue($isHidden(self::$r['permission_' . $state]), $state);
+		}
+		self::assertFalse($isHidden(self::$r['permission_public']), 'public');
+		$loose = self::$r['permission_loose'];
+		self::assertTrue($isHidden($loose), 'no role grants it');
+
+		$change = function (string $method) use ($loose): void {
+			$role = self::role('public');
+			$role->of(false);
+			$role->$method($loose);
+			wire('roles')->save($role);
+		};
+		$change('addPermission');
+		try {
+			self::assertFalse($isHidden($loose), 'a role of a public project grants it');
+		} finally {
+			$change('removePermission');
+		}
+		self::assertTrue($isHidden($loose), 'no role grants it any more');
+
+		$new = wire('permissions')->add(Fixtures::SECRET_ROLE_PREFIX . 'permission-new');
+		try {
+			self::assertTrue($isHidden($new), 'new permission');
+		} finally {
+			wire('permissions')->delete($new);
+		}
+		self::assertFalse($isHidden($new), 'deleted permission');
+	}
+
+	/**
+	 * The field "permissions" outside of a search: options and labels.
+	 */
+	public function testPermissionsFieldNamesNoPermissionOfASecretProject(): void {
+		$hidden = [self::$r['permission_not_released'], self::$r['permission_unpublished'], self::$r['permission_loose']];
+		$shown = [self::$r['permission_public'], self::$r['permission_shared']];
+		$placeholder = wire('secretPages')->getPlaceholderLabel();
+		$role = self::role('not_released');
+		foreach (['manager' => true, 'seer' => false] as $who => $hides) {
+			$this->asUser($who);
+			$this->inAdmin();
+			$inputfield = wire('fields')->get('permissions')->getInputfield($role);
+			self::assertInstanceOf(\ProcessWire\InputfieldPage::class, $inputfield);
+			$offered = $inputfield->getSelectablePages($role)->explode('id');
+			foreach ($hidden as $permission) {
+				self::assertSame(!$hides, in_array($permission->id, $offered, true), $who . ', ' . $permission->name);
+				self::assertSame($hides, $inputfield->getPageLabel($permission) === $placeholder, $who . ', label, ' . $permission->name);
+			}
+			foreach ($shown as $permission) {
+				self::assertContains($permission->id, $offered, $who . ', ' . $permission->name);
+				self::assertNotSame($placeholder, $inputfield->getPageLabel($permission), $who . ', label, ' . $permission->name);
+			}
+		}
+	}
+
 	public function testUserListWithoutListerShowsNoSecretRole(): void {
 		self::assertContains('roles', (array) wire('modules')->getConfig('ProcessUser', 'showFields'), 'The user list shows the column roles.');
 

@@ -27,6 +27,12 @@ class SeoService extends TwackComponent {
 
 	const MONTHS = ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
 
+	/** Types of the fields whose own value can be filled in for a placeholder in a SEO text. */
+	const PLACEHOLDER_FIELDTYPES = ['FieldtypePageTitle', 'FieldtypeText', 'FieldtypeTextarea', 'FieldtypeURL', 'FieldtypeInteger', 'FieldtypeFloat', 'FieldtypeDatetime', 'FieldtypeImage'];
+
+	/** Placeholders for values of the SEO field itself (Open Graph inherits them). */
+	const PLACEHOLDER_SEO_VALUES = [self::SEO_FIELD . '.meta.title', self::SEO_FIELD . '.meta.description'];
+
 	protected $configurationService;
 
 	/** Width and height of the preview images resolved in this request, by URL. */
@@ -71,6 +77,74 @@ class SeoService extends TwackComponent {
 			'image' => $this->getDefaultImageUrl(),
 			'noindex' => $this->isNoindex(null)
 		];
+	}
+
+	/**
+	 * Removes the placeholders from stored values of the SEO field that are
+	 * not allowed for the page (isAllowedPlaceholder()). Text in braces that
+	 * is no placeholder stays.
+	 * @param Page $page
+	 * @param array<string, mixed> $values e.g. `meta_title` => '{title}'
+	 * @return array<string, mixed>
+	 */
+	public function withoutForeignPlaceholders(Page $page, array $values) {
+		foreach ($values as $key => $value) {
+			if (!is_string($value) || strpos($value, '{') === false) {
+				continue;
+			}
+
+			$replace = function (array $match) use ($page, $key) {
+				return $this->isAllowedPlaceholder($page, $match[1], (string) $key) ? $match[0] : '';
+			};
+
+			// SeoMaestro reads an image value in braces as one name, whatever
+			// it contains. In texts, a name has the characters that ProcessWire
+			// accepts (WireTextTools::findPlaceholders()).
+			$pattern = strpos($key, 'opengraph_image') === 0 && strpos($key, 'opengraph_imageAlt') !== 0
+				? '/\{(.*)\}/s'
+				: '/\{([-_.|a-zA-Z0-9]+)\}/';
+
+			// Removing a placeholder can leave another one behind.
+			do {
+				$previous = $value;
+				$value = (string) preg_replace_callback($pattern, $replace, $previous);
+			} while ($value !== $previous);
+			$values[$key] = $value;
+		}
+
+		return $values;
+	}
+
+	/**
+	 * Whether a placeholder may be filled in: a simple field of the page
+	 * itself (text, number, date or image, no system field and no field with
+	 * its own access rules), or a value of PLACEHOLDER_SEO_VALUES. Properties
+	 * of the page, fields that hold other pages, subfields and alternatives
+	 * (`{a|b}`) are not allowed. The meta values must not name each other in a
+	 * circle: the meta title names none of PLACEHOLDER_SEO_VALUES, the meta
+	 * description only the meta title.
+	 * @param Page $page
+	 * @param string $name placeholder without braces
+	 * @param string $key value that contains the placeholder, e.g. "meta_title", with the language id for other languages
+	 * @return bool
+	 */
+	protected function isAllowedPlaceholder(Page $page, $name, $key) {
+		if (in_array($name, self::PLACEHOLDER_SEO_VALUES, true)) {
+			if (strpos($key, 'meta_description') === 0) {
+				return $name === self::SEO_FIELD . '.meta.title';
+			}
+
+			return strpos($key, 'meta_title') !== 0;
+		}
+
+		$field = $page->template && preg_match('/^[_a-zA-Z0-9]+$/', $name) ? $page->template->fieldgroup->getFieldContext($name) : null;
+		if (!($field instanceof Field) || $field->name !== $name || !$field->type) {
+			return false;
+		}
+
+		return in_array($field->type->className(), self::PLACEHOLDER_FIELDTYPES, true)
+			&& !$field->useRoles
+			&& ($name === 'title' || !$field->hasFlag(Field::flagSystem));
 	}
 
 	/**
