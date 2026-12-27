@@ -98,7 +98,7 @@ class EventsService extends TwackComponent {
 					return is_scalar($tag) ? trim((string) $tag) : '';
 				}, $tags), 'strlen'));
 				if (!empty($tags)) {
-					$selector[] = ['tags', $tags];
+					$selector[] = ['tags', $this->wire('secretPages')->withoutHiddenTagFilters($tags)];
 				}
 			}
 		}

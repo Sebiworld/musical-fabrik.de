@@ -139,6 +139,69 @@ final class SeoServiceTest extends TestCase {
 		self::assertLessThanOrEqual(1200, $this->imageWidth($image));
 	}
 
+	/**
+	 * The Open Graph values inherit the meta values of the same page, and an
+	 * inherited value contains no more than the meta value itself.
+	 */
+	public function testOpenGraphInheritsTheMetaValues(): void {
+		try {
+			$p = Fixtures::createSeoPlaceholderTree();
+
+			$inherited = Fixtures::setSeoValues($p['project'], ['meta_title' => 'Eigener Titel', 'meta_description' => 'Eigene Beschreibung'])->seo;
+			self::assertSame($this->formatTitle('Eigener Titel'), $inherited->opengraph->title);
+			self::assertSame('Eigene Beschreibung', $inherited->opengraph->description);
+			self::assertStringEndsWith('/' . Fixtures::SEO_PLACEHOLDER_IMAGE, $inherited->opengraph->image);
+
+			$maintained = Fixtures::setSeoValues($p['project'], [
+				'meta_title' => 'Eigener Titel',
+				'opengraph_title' => 'Geteilt: {seo.meta.title}',
+				'opengraph_description' => '{seo.meta.description} {title}',
+			])->seo;
+			self::assertSame('Geteilt: ' . $this->formatTitle('Eigener Titel'), $maintained->opengraph->title);
+			self::assertStringContainsString('Eigene Einleitung.', $maintained->opengraph->description);
+			self::assertStringEndsWith('Test Fixture SEO Placeholder Project', $maintained->opengraph->description);
+
+			$other = Fixtures::setSeoValues($p['project'], [
+				'meta_title' => 'Titel {createdUser.email}',
+				'meta_description' => 'Text {siblings}{createdUser.email}',
+				'opengraph_image' => '{siblings.main_image}',
+			])->seo;
+			foreach ([$other->opengraph->title, $other->opengraph->description] as $value) {
+				self::assertStringNotContainsString(Fixtures::SEO_PLACEHOLDER_EMAIL, $value);
+				self::assertStringNotContainsString(Fixtures::SEO_PLACEHOLDER_SECRET_TITLE, $value);
+			}
+			self::assertSame('', (string) $other->opengraph->getUnformatted('image'));
+		} finally {
+			Fixtures::deleteSeoPlaceholderTree();
+		}
+	}
+
+	/**
+	 * The meta title names no value of the SEO field, the meta description only
+	 * the meta title, in every language. Open Graph and Twitter name both.
+	 */
+	public function testMetaValuesDoNotNameEachOtherInACircle(): void {
+		$text = 'A {seo.meta.title} {seo.meta.description} {title}';
+		$languages = [''];
+		foreach (wire('languages') as $language) {
+			$languages[] = (string) $language->id;
+		}
+		self::assertGreaterThan(1, count($languages));
+
+		$values = $expected = [];
+		foreach ($languages as $language) {
+			$values['meta_title' . $language] = $values['meta_description' . $language] = $text;
+			$values['opengraph_title' . $language] = $values['twitter_description' . $language] = $text;
+			$expected['meta_title' . $language] = 'A   {title}';
+			$expected['meta_description' . $language] = 'A {seo.meta.title}  {title}';
+			$expected['opengraph_title' . $language] = $expected['twitter_description' . $language] = $text;
+		}
+
+		$result = $this->service->withoutForeignPlaceholders(self::$pages['plain'], $values);
+
+		self::assertEquals($expected, $result);
+	}
+
 	public function testNoindexFromTheConfigurationAppliesToEveryPage(): void {
 		wire('config')->noindex = true;
 

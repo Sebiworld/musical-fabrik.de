@@ -16,7 +16,7 @@ use function ProcessWire\wire;
  * with margins of several minutes.
  */
 final class NextPerformanceRoutesTest extends ApiTestCase {
-	private const ITEM_KEYS = ['id', 'title', 'timestamp', 'timestamp_until', 'admission_minutes', 'hall_admission_minutes', 'ticket_url', 'event', 'project', 'casts'];
+	private const ITEM_KEYS = ['id', 'title', 'timestamp', 'timestamp_until', 'admission_minutes', 'hall_admission_minutes', 'ticket_url', 'event', 'project', 'casts', 'is_public'];
 
 	/** @var array<string, Page> */
 	private static array $pages = [];

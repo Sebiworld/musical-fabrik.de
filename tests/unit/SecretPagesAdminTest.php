@@ -139,6 +139,49 @@ final class SecretPagesAdminTest extends TestCase {
 		}
 	}
 
+	/**
+	 * Only a search with conditions of the user leaves out secret pages in
+	 * every status and access mode. All other finds of the same request, e.g.
+	 * for a delete or for unique names, find every page.
+	 */
+	public function testFindsOutsideAUserSearchFindEveryPage(): void {
+		$secretPages = wire('secretPages');
+		$all = 'template=project|default_page|article|portrait, name^=' . Fixtures::SECRET_PREFIX . ', include=all';
+		$below = 'has_parent=' . self::page('unpublished')->id . ', include=all';
+		$child = 'template=projects_container, children.name=' . self::page('not_released')->name;
+		$item = 'template=repeater_contents, id=' . self::page('not_released_item')->id . ', include=all';
+		$count = fn (): array => array_map(fn (string $selector): int => wire('pages')->count($selector), [$all, $below, $child, $item]);
+		$this->notInAdmin();
+		$expected = $count();
+		self::assertNotContains(0, $expected);
+
+		$this->asUser('editor');
+		$this->inAdmin();
+		self::assertSame($expected, $count(), 'before a search');
+
+		$secretPages->startUserSearch();
+		try {
+			$found = wire('pages')->findIDs($all);
+			self::assertSame([], array_values(array_intersect(self::secretIds(), $found)), 'during a search');
+			self::assertSame([], array_values(array_diff(self::publicIds(), $found)), 'public pages during a search');
+			self::assertSame([0, 0, 0], array_slice($count(), 1), 'during a search');
+		} finally {
+			$secretPages->endUserSearch();
+		}
+		self::assertSame($expected, $count(), 'after a search');
+
+		foreach (['previewer', 'superuser'] as $who) {
+			$this->asUser($who);
+			$this->inAdmin();
+			$secretPages->startUserSearch();
+			try {
+				self::assertSame($expected, $count(), $who . ' during a search');
+			} finally {
+				$secretPages->endUserSearch();
+			}
+		}
+	}
+
 	public function testAdminSearchesOfferNoSecretPage(): void {
 		$this->asUser('editor');
 		$this->inAdmin();
@@ -421,7 +464,7 @@ final class SecretPagesAdminTest extends TestCase {
 		self::assertSame($message, $error->getMessage(), 'page add, parent does not exist');
 	}
 
-	public function testTagsUsedOnlyInSecretProjectsAreSecret(): void {
+	public function testTagsOfSecretProjectsAreSecret(): void {
 		$tags = self::projectTags();
 		self::assertSame(['not_released', 'public', 'unpublished'], array_keys($tags), 'Saving the pages created one tag per project.');
 
@@ -446,19 +489,235 @@ final class SecretPagesAdminTest extends TestCase {
 		self::assertFalse(self::reload($tags['unpublished'])->isPublic(), 'isPublic, tag of unpublished');
 		self::assertTrue(self::reload($tags['public'])->isPublic(), 'isPublic, public tag');
 
-		// A page outside the secret projects that uses the tag shows it anyway: no longer secret.
-		$db = wire('database');
-		$article = self::page('public_article');
-		$tag = (int) $tags['not_released']->id;
-		$db->exec('INSERT INTO field_tags (pages_id, data, sort) VALUES (' . (int) $article->id . ', ' . $tag . ', 99)');
+		// Also when a page outside the secret projects uses them.
+		foreach (self::SECRET_STATES as $state) {
+			Fixtures::addStoredReference(self::page('public_article'), 'tags', $tags[$state]);
+		}
 		try {
 			$secretPages->clearCache();
-			self::assertFalse($secretPages->isSecret(self::reload($tags['not_released'])), 'tag also used by a public page');
+			foreach (self::SECRET_STATES as $state) {
+				self::assertTrue($secretPages->isSecret(self::reload($tags[$state])), 'tag of ' . $state . ', also used by a public page');
+			}
+			self::assertFalse($secretPages->isSecret(self::reload($tags['public'])), 'tag of the public project');
 		} finally {
-			$db->exec('DELETE FROM field_tags WHERE pages_id=' . (int) $article->id . ' AND data=' . $tag);
+			wire('database')->exec('DELETE FROM field_tags WHERE pages_id=' . self::page('public_article')->id . ' AND data IN (' . $tags['not_released']->id . ',' . $tags['unpublished']->id . ')');
 			$secretPages->clearCache();
 		}
-		self::assertTrue($secretPages->isSecret(self::reload($tags['not_released'])), 'tag no longer used by a public page');
+	}
+
+	public function testATagIsSecretAsLongAsItIsNamedLikeASecretProject(): void {
+		wire('users')->setCurrentUser(self::superuser());
+		$tag = self::projectTags()['unpublished'];
+		$title = Fixtures::SECRET_PROJECT_TITLES['unpublished'];
+		$isSecret = fn (): bool => wire('secretPages')->isSecret(self::reload($tag));
+		$rename = function (string $title) use ($tag): void {
+			$page = self::reload($tag);
+			$page->of(false);
+			$page->title = $title;
+			$page->save('title');
+		};
+		$project = function (callable $change, ?string $field = null): void {
+			$page = self::reload(self::page('unpublished'));
+			$page->of(false);
+			$change($page);
+			$page->save($field);
+		};
+		Fixtures::addStoredReference(self::page('public_article'), 'tags', $tag);
+		wire('secretPages')->clearCache();
+		try {
+			self::assertTrue($isSecret(), 'title of the project');
+			$rename('  ' . mb_strtoupper($title) . ' ');
+			self::assertTrue($isSecret(), 'other case and space around the title');
+			$rename(str_replace(' ', "  \t", $title));
+			self::assertTrue($isSecret(), 'repeated space in the title');
+			$rename('Test Fixture Secret Another Title');
+			self::assertFalse($isSecret(), 'title of its own');
+			$rename($title);
+			self::assertTrue($isSecret(), 'title of the project again');
+
+			$project(fn (Page $page) => $page->title = 'Test Fixture Secret Renamed Project', 'title');
+			self::assertFalse($isSecret(), 'project has another title');
+			$project(fn (Page $page) => $page->title = $title, 'title');
+			self::assertTrue($isSecret(), 'project has the title again');
+
+			$project(fn (Page $page) => $page->removeStatus(Page::statusUnpublished));
+			self::assertFalse($isSecret(), 'published');
+			$project(function (Page $page): void {
+				$page->releasetime_start_activate = 1;
+				$page->releasetime_start = time() + 2;
+			});
+			self::assertTrue($isSecret(), 'before the release time');
+			sleep(3);
+			self::assertFalse($isSecret(), 'release time reached, nothing saved');
+			$project(function (Page $page): void {
+				$page->releasetime_start_activate = 0;
+				$page->releasetime_start = '';
+				$page->addStatus(Page::statusUnpublished);
+			});
+			self::assertTrue($isSecret(), 'unpublished again');
+
+			// Another project with the same title that is not secret.
+			$public = self::reload(self::page('public'));
+			$public->of(false);
+			$public->title = $title;
+			$public->save('title');
+			self::assertFalse($isSecret(), 'title of a public project as well');
+			wire('database')->exec('UPDATE pages SET status=status | ' . Page::statusTrash . ' WHERE id=' . $public->id);
+			wire('secretPages')->clearCache();
+			self::assertTrue($isSecret(), 'title of a public project in the trash');
+		} finally {
+			wire('database')->exec('UPDATE pages SET status=status & ~' . Page::statusTrash . ' WHERE id=' . self::page('public')->id);
+			$public = self::reload(self::page('public'));
+			$public->of(false);
+			$public->title = Fixtures::SECRET_PROJECT_TITLES['public'];
+			$public->save('title');
+			$rename($title);
+			$project(function (Page $page) use ($title): void {
+				$page->title = $title;
+				$page->addStatus(Page::statusUnpublished);
+			});
+			wire('database')->exec('DELETE FROM field_tags WHERE pages_id=' . self::page('public_article')->id . ' AND data=' . $tag->id);
+			wire('secretPages')->clearCache();
+		}
+	}
+
+	/**
+	 * A tag that only one page uses is secret as long as this page is below a
+	 * secret project, at any depth, whatever its status and also right after
+	 * it was created or moved.
+	 */
+	public function testATagIsSecretAsLongAsOnlyPagesBelowASecretProjectUseIt(): void {
+		wire('users')->setCurrentUser(self::superuser());
+		$pages = wire('pages');
+		$secret = self::page('not_released');
+		$public = self::page('public');
+		$add = function (string $template, Page $parent, string $name, int $status = 1): Page {
+			$page = new Page(wire('templates')->get($template));
+			$page->parent = $parent;
+			$page->name = Fixtures::SECRET_PREFIX . $name;
+			$page->title = 'Test Fixture Secret ' . $name;
+			$page->status = $status;
+			$page->save();
+
+			return $page;
+		};
+		$created = [];
+		try {
+			$tag = $created[] = $add('tag', $pages->get('template=tags_container'), 'depth-tag');
+			$level1 = $created[] = $add('default_page', $secret, 'depth-1');
+			$level2 = $created[] = $add('default_page', $level1, 'depth-2');
+			$level3 = $created[] = $add('default_page', $level2, 'depth-3');
+			$others = ['unpublished' => Page::statusUnpublished, 'hidden' => Page::statusHidden];
+			foreach ($others as $name => $status) {
+				$others[$name] = $created[] = $add('default_page', $level2, 'depth-' . $name, Page::statusOn | $status);
+			}
+			$isSecret = function () use ($tag): bool {
+				wire('secretPages')->clearCache();
+
+				return in_array($tag->id, wire('secretPages')->getSecretTagIds(), true);
+			};
+			foreach (['project' => $secret, 'child' => $level1, 'grandchild' => $level2, 'deepest' => $level3] + $others as $label => $page) {
+				Fixtures::addStoredReference($page, 'tags', $tag);
+				self::assertTrue($isSecret(), $label);
+				wire('database')->exec('DELETE FROM field_tags WHERE data=' . $tag->id);
+				self::assertFalse($isSecret(), $label . ', not used');
+			}
+
+			Fixtures::addStoredReference($level3, 'tags', $tag);
+			foreach ([[$public, false], [$secret, true]] as [$parent, $expected]) {
+				$pages->uncacheAll();
+				$moved = $pages->get($level1->id);
+				$moved->of(false);
+				$moved->parent = $pages->get($parent->id);
+				$moved->save();
+				self::assertSame($expected, $isSecret(), 'moved below ' . $parent->name);
+			}
+		} finally {
+			wire('database')->exec('DELETE FROM field_tags WHERE data=' . (int) ($created[0]->id ?? 0));
+			foreach (array_reverse($created) as $page) {
+				$pages->delete($page, true);
+			}
+			wire('secretPages')->clearCache();
+		}
+	}
+
+	/**
+	 * The files of a whole branch (page, children, repeater items) follow it at
+	 * once: below a secret project they are secured, below a public one public.
+	 * Files in the trash are never public, or a branch of a secret project
+	 * would get public files there, where it is no longer below the project.
+	 */
+	public function testFilesFollowABranchThatMovesOrGoesToTheTrash(): void {
+		wire('users')->setCurrentUser(self::superuser());
+		$pages = wire('pages');
+		$branch = [];
+		$reload = function (string $key) use (&$branch): Page {
+			wire('pages')->uncacheAll();
+			$page = self::reload($branch[$key]);
+			$page->of(false);
+
+			return $page;
+		};
+		$assertAll = function (string $expected, string $message) use (&$branch): void {
+			foreach ($branch as $key => $page) {
+				self::assertDirectory($expected, $page, $message . ', ' . $key);
+			}
+		};
+		$move = function (string $state) use ($reload): void {
+			$page = $reload('page');
+			$page->parent = self::page($state);
+			wire('pages')->save($page);
+		};
+		try {
+			$parent = self::page('public');
+			foreach (['page', 'child', 'grandchild'] as $key) {
+				$page = new Page(wire('templates')->get('default_page'));
+				$page->parent = $parent;
+				$page->name = Fixtures::SECRET_PREFIX . 'branch-' . $key;
+				$page->title = 'Test Fixture Secret Branch';
+				$page->save();
+				$branch[$key] = $page;
+				Fixtures::addGeneratedImage($page, 'main_image', Fixtures::SECRET_IMAGE, 60, 40);
+				$parent = $reload($key);
+			}
+			$child = $reload('child');
+			$item = $child->contents->getNewItem();
+			$item->of(false);
+			$item->repeater_matrix_type = 6;
+			$item->save();
+			$child->save();
+			Fixtures::addGeneratedImage($item, 'image', Fixtures::SECRET_ITEM_IMAGE, 60, 40);
+			$branch['item'] = $item;
+			$assertAll('public', 'below the public project');
+
+			foreach (self::SECRET_STATES as $state) {
+				$move($state);
+				$assertAll('secure', 'moved below ' . $state);
+
+				$pages->trash($reload('page'));
+				$assertAll('secure', 'trashed below ' . $state);
+				foreach (array_keys($branch) as $key) {
+					PagefilesManager::_path($reload($key));
+				}
+				$assertAll('secure', 'trashed below ' . $state . ', files used');
+
+				$pages->restore($reload('page'));
+				self::assertSame(self::page($state)->id, $reload('page')->parent->id, 'restored below ' . $state);
+				$assertAll('secure', 'restored below ' . $state);
+
+				$move('public');
+				$assertAll('public', 'moved from ' . $state . ' below the public project');
+			}
+
+			$pages->trash($reload('page'));
+			$assertAll('secure', 'trashed below the public project');
+			$pages->restore($reload('page'));
+			$assertAll('public', 'restored below the public project');
+		} finally {
+			if ($branch) {
+				$pages->delete($reload('page'), true);
+			}
+		}
 	}
 
 	public function testTwoFilesDirectoriesOfAPageAreLogged(): void {
