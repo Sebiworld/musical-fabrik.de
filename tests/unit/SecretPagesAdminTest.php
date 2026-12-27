@@ -641,6 +641,85 @@ final class SecretPagesAdminTest extends TestCase {
 		}
 	}
 
+	/**
+	 * The files of a whole branch (page, children, repeater items) follow it at
+	 * once: below a secret project they are secured, below a public one public.
+	 * Files in the trash are never public, or a branch of a secret project
+	 * would get public files there, where it is no longer below the project.
+	 */
+	public function testFilesFollowABranchThatMovesOrGoesToTheTrash(): void {
+		wire('users')->setCurrentUser(self::superuser());
+		$pages = wire('pages');
+		$branch = [];
+		$reload = function (string $key) use (&$branch): Page {
+			wire('pages')->uncacheAll();
+			$page = self::reload($branch[$key]);
+			$page->of(false);
+
+			return $page;
+		};
+		$assertAll = function (string $expected, string $message) use (&$branch): void {
+			foreach ($branch as $key => $page) {
+				self::assertDirectory($expected, $page, $message . ', ' . $key);
+			}
+		};
+		$move = function (string $state) use ($reload): void {
+			$page = $reload('page');
+			$page->parent = self::page($state);
+			wire('pages')->save($page);
+		};
+		try {
+			$parent = self::page('public');
+			foreach (['page', 'child', 'grandchild'] as $key) {
+				$page = new Page(wire('templates')->get('default_page'));
+				$page->parent = $parent;
+				$page->name = Fixtures::SECRET_PREFIX . 'branch-' . $key;
+				$page->title = 'Test Fixture Secret Branch';
+				$page->save();
+				$branch[$key] = $page;
+				Fixtures::addGeneratedImage($page, 'main_image', Fixtures::SECRET_IMAGE, 60, 40);
+				$parent = $reload($key);
+			}
+			$child = $reload('child');
+			$item = $child->contents->getNewItem();
+			$item->of(false);
+			$item->repeater_matrix_type = 6;
+			$item->save();
+			$child->save();
+			Fixtures::addGeneratedImage($item, 'image', Fixtures::SECRET_ITEM_IMAGE, 60, 40);
+			$branch['item'] = $item;
+			$assertAll('public', 'below the public project');
+
+			foreach (self::SECRET_STATES as $state) {
+				$move($state);
+				$assertAll('secure', 'moved below ' . $state);
+
+				$pages->trash($reload('page'));
+				$assertAll('secure', 'trashed below ' . $state);
+				foreach (array_keys($branch) as $key) {
+					PagefilesManager::_path($reload($key));
+				}
+				$assertAll('secure', 'trashed below ' . $state . ', files used');
+
+				$pages->restore($reload('page'));
+				self::assertSame(self::page($state)->id, $reload('page')->parent->id, 'restored below ' . $state);
+				$assertAll('secure', 'restored below ' . $state);
+
+				$move('public');
+				$assertAll('public', 'moved from ' . $state . ' below the public project');
+			}
+
+			$pages->trash($reload('page'));
+			$assertAll('secure', 'trashed below the public project');
+			$pages->restore($reload('page'));
+			$assertAll('public', 'restored below the public project');
+		} finally {
+			if ($branch) {
+				$pages->delete($reload('page'), true);
+			}
+		}
+	}
+
 	public function testTwoFilesDirectoriesOfAPageAreLogged(): void {
 		$info = self::page('not_released_info');
 		$config = wire('config');

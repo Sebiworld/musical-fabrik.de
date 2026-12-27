@@ -666,8 +666,9 @@ class SecretPages extends Wire {
 	}
 
 	/**
-	 * Moves the file directories of a project, of all pages below it and of
-	 * their repeater items to the place that matches their visibility now:
+	 * Moves the file directories of a project (or of another page that was
+	 * moved), of all pages below it and of their repeater items to the place
+	 * that matches their visibility now:
 	 * ProcessWire renames a directory (with or without the prefix of
 	 * $config->pagefileSecure) only when the files path of that page is used.
 	 * Without this, the pages below a project that just became secret would

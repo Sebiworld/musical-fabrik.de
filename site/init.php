@@ -448,8 +448,12 @@ $wire->addHookBefore('ProcessPageSort::execute', function (HookEvent $event) use
 // Files of secret pages are not public: with $config->pagefileSecure,
 // ProcessWire moves their directory to the secured one (prefix "-"), which the
 // web server does not deliver. Repeater items ask the page that holds them.
+// Files in the trash are not public either: a page trashed below a secret
+// project is no longer below it. ProcessWire moves the directories of its
+// children before they get the status of the trash, but isTrash() also looks
+// at the parents.
 $wire->addHookAfter('Page::isPublic', function (HookEvent $event) use ($secretPages) {
-	if ($event->return && $secretPages->isSecret($event->object)) {
+	if ($event->return && ($event->object->isTrash() || $secretPages->isSecret($event->object))) {
 		$event->return = false;
 	}
 });
@@ -470,6 +474,15 @@ $wire->addHookAfter('Pages::saved', function (HookEvent $event) use ($secretPage
 	}
 	$secretPages->clearCache();
 	if ($page->template->name === SecretPages::PROJECT_TEMPLATE) {
+		$secretPages->syncFileDirectories($page);
+	}
+});
+// A page that moves (also to and from the trash) takes the directories of its
+// whole branch along. ProcessWire itself leaves out the repeater items.
+// Projects are covered by the hook above.
+$wire->addHookAfter('Pages::moved', function (HookEvent $event) use ($secretPages) {
+	$page = $event->arguments(0);
+	if ($page instanceof Page && $page->template && $page->template->name !== SecretPages::PROJECT_TEMPLATE) {
 		$secretPages->syncFileDirectories($page);
 	}
 });
