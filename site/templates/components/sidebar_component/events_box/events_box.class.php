@@ -137,7 +137,8 @@ class EventsBox extends TwackComponent {
 		$this->performances    = $performances;
 		$this->performancesOld = $performancesOld;
 
-		if ($projectPage->template->hasField('page_reference') && $projectPage->page_reference->id) {
+		// Only a ticket page the current user may see:
+		if ($projectPage->template->hasField('page_reference') && $projectPage->page_reference->id && $projectPage->page_reference->viewable()) {
 			$this->ticketPage = $projectPage->page_reference;
 		}
 	}

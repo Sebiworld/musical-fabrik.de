@@ -12,6 +12,7 @@ require_once __DIR__ . '/ProjectRolesApi.class.php';
 require_once __DIR__ . '/PageListApi.class.php';
 require_once __DIR__ . '/PerformanceApi.class.php';
 require_once __DIR__ . '/PageUnlockApi.class.php';
+require_once __DIR__ . '/AccountApi.class.php';
 
 // Route tpage (module Twack >= 2.4.0): answer pages the user may not view with 404 like missing pages.
 if (property_exists(TwackApiAccess::class, 'hideInaccessiblePages')) {
@@ -23,7 +24,7 @@ $routes = [
 		['GET', '', GeneralApi::class, 'currentUser', [], [
 			// documentation
 			'summary' => 'Get the current user',
-			'description' => 'Get the user from the current session.',
+			'description' => 'Get the user from the current session. Roles of projects that are not released yet, and permissions that only these roles grant, are left out for users who may not see such projects.',
 			'tags' => ['Authentication'],
 			'security' => [
 				['apiKey' => []],
@@ -47,6 +48,14 @@ $routes = [
 									'name' => [
 										'type' => 'string',
 										'example' => 'sebi'
+									],
+									'email' => [
+										'type' => 'string',
+										'description' => 'Login address of the account (empty for guests)'
+									],
+									'account_managed_in_admin' => [
+										'type' => 'boolean',
+										'description' => 'Superuser or a role with page-edit: address, password and deletion are handled in the admin'
 									],
 									'loggedIn' => [
 										'type' => 'boolean'
@@ -160,5 +169,9 @@ $routes = [
 	'page-unlock' => [
 		['OPTIONS', '{id:\d+}', ['POST']],
 		['POST', '{id:\d+}', PageUnlockApi::class, 'unlockPage']
-	]
+	],
+
+	// Self-registration: the registration routes exist only while the MfAuth setting "activate_registration" is on.
+	// Account management (password, address, profile, logout everywhere, deletion) is always available.
+	'account' => array_merge(AccountApi::routes(AccountApi::isRegistrationActive()), AccountApi::managementRoutes())
 ];

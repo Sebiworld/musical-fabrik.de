@@ -639,6 +639,35 @@ final class Fixtures {
 		}
 	}
 
+	public const IMAGE_SIZES_PAGE_NAME = 'test-fixture-image-sizes';
+	public const IMAGE_SIZES_IMAGE = 'test-fixture-sizes.jpg';
+	public const IMAGE_SIZES_IMAGE_SIZE = [4000, 400];
+	public const IMAGE_SIZES_SVG = 'test-fixture-sizes.svg';
+	public const IMAGE_SIZES_FILES = ['test-fixture-sizes.pdf', 'test-fixture-sizes.mp3'];
+
+	/**
+	 * Creates a published page for the image sizes of the file endpoint: a
+	 * JPEG above the largest size (main_image), an SVG (card_image), a PDF
+	 * and an audio file (files). Remove it again with deleteImageSizesPage().
+	 */
+	public static function createImageSizesPage(): Page {
+		self::deleteImageSizesPage();
+		$page = self::newPage('default_page', wire('pages')->get('/'), self::IMAGE_SIZES_PAGE_NAME, 'Test Fixture Image Sizes');
+		self::addGeneratedImage($page, 'main_image', self::IMAGE_SIZES_IMAGE, ...self::IMAGE_SIZES_IMAGE_SIZE);
+		self::addGeneratedFile($page, 'card_image', self::IMAGE_SIZES_SVG, '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><rect width="40" height="20"/></svg>');
+		foreach (self::IMAGE_SIZES_FILES as $basename) {
+			self::addGeneratedFile($page, 'files', $basename, 'content of ' . $basename);
+		}
+
+		return $page;
+	}
+
+	public static function deleteImageSizesPage(): void {
+		foreach (wire('pages')->find('parent=1, name=' . self::IMAGE_SIZES_PAGE_NAME . ', include=all') as $page) {
+			wire('pages')->delete($page, true);
+		}
+	}
+
 	public const PORTRAITS_CONTAINER_PATH = '/projekte/test-fixture-project/mitwirkenden_portraits/';
 	public const PORTRAIT_FIXTURE_PREFIX = 'test-fixture-portrait-access-';
 
@@ -934,6 +963,239 @@ final class Fixtures {
 		}
 	}
 
+	public const SEO_PLACEHOLDER_PREFIX = 'test-fixture-seo-placeholder-';
+	public const SEO_PLACEHOLDER_EMAIL = 'test-fixture-seo-placeholder@example.com';
+	public const SEO_PLACEHOLDER_SECRET_TITLE = 'Test Fixture SEO Placeholder Secret Project';
+	public const SEO_PLACEHOLDER_PASSWORD = 'test-fixture-seo-page-password';
+	public const SEO_PLACEHOLDER_IMAGE = 'test-fixture-seo-placeholder.jpg';
+
+	/**
+	 * Creates pages for the placeholders in the field `seo`, all created by
+	 * an account of its own ("author", with SEO_PLACEHOLDER_EMAIL):
+	 * - project: published, with intro and main image; its page reference
+	 *   field points to the project "secret"
+	 * - secret: project that is not released yet, next to "project"
+	 * - page: page below "project", with SEO_PLACEHOLDER_PASSWORD, not active
+	 * - area: page with a free text
+	 * Remove them again with deleteSeoPlaceholderTree().
+	 *
+	 * @return array<string, Page>
+	 */
+	public static function createSeoPlaceholderTree(): array {
+		self::deleteSeoPlaceholderTree();
+
+		$pages = wire('pages');
+		$users = wire('users');
+		$name = self::SEO_PLACEHOLDER_PREFIX;
+
+		$author = $users->add($name . 'author');
+		$author->of(false);
+		$author->email = self::SEO_PLACEHOLDER_EMAIL;
+		$author->pass = bin2hex(random_bytes(16));
+		$author->addRole('superuser');
+		$users->save($author);
+		$p = ['author' => $author];
+
+		$previous = wire('user');
+		$users->setCurrentUser($author);
+		try {
+			$projects = $pages->get('template=projects_container');
+			$p['secret'] = self::newPage('project', $projects, $name . 'secret', self::SEO_PLACEHOLDER_SECRET_TITLE, [
+				'releasetime_start_activate' => 1,
+				'releasetime_start' => 4102444800,
+			]);
+			$p['project'] = self::newPage('project', $projects, $name . 'project', 'Test Fixture SEO Placeholder Project', [
+				'intro' => '<p>Eigene Einleitung.</p>',
+				'page_reference' => $p['secret'],
+			]);
+			self::addGeneratedImage($p['project'], 'main_image', self::SEO_PLACEHOLDER_IMAGE, 400, 300);
+			$p['page'] = self::newPage('default_page', $p['project'], $name . 'page', 'Test Fixture SEO Placeholder Page', [
+				'pageaccess_password' => self::SEO_PLACEHOLDER_PASSWORD,
+			]);
+			$p['area'] = self::newPage('area', $pages->get('template=area')->parent, $name . 'area', 'Test Fixture SEO Placeholder Area', [
+				'freetext' => '<p>Eigener Freitext.</p>',
+			]);
+		} finally {
+			$users->setCurrentUser($previous);
+		}
+
+		return $p;
+	}
+
+	/**
+	 * Stores values in the field `seo` of a page and returns the page, loaded
+	 * again. Keys like "meta_description"; everything else gets inherited.
+	 *
+	 * @param array<string, string> $values
+	 */
+	public static function setSeoValues(Page $page, array $values): Page {
+		$pages = wire('pages');
+		$pages->uncacheAll();
+		$page = $pages->get('id=' . $page->id . ', include=all');
+		$page->of(false);
+		foreach (['meta_title', 'meta_description', 'opengraph_title', 'opengraph_description', 'opengraph_image'] as $key) {
+			[$group, $name] = explode('_', $key);
+			$page->seo->get($group)->set($name, $values[$key] ?? 'inherit');
+		}
+		$pages->save($page, ['quiet' => true]);
+		$pages->uncacheAll();
+
+		return $pages->get('id=' . $page->id . ', include=all');
+	}
+
+	/**
+	 * Rows of the installed modules and of the caches about them, for
+	 * restoreModules().
+	 *
+	 * @return array<string, array<int|string, array<string, mixed>>> rows by table and key
+	 */
+	public static function storedModules(): array {
+		$rows = [];
+		foreach (['modules' => ['id', '1'], 'caches' => ['name', "name LIKE 'Modules%'"]] as $table => [$key, $where]) {
+			$rows[$table] = [];
+			foreach (wire('database')->query("SELECT * FROM `$table` WHERE $where ORDER BY `$key`")->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+				$rows[$table][$row[$key]] = $row;
+			}
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Puts back the rows of storedModules() and removes newer ones.
+	 *
+	 * @param array<string, array<int|string, array<string, mixed>>> $stored
+	 */
+	public static function restoreModules(array $stored): void {
+		$database = wire('database');
+		foreach (self::storedModules() as $table => $rows) {
+			$key = $table === 'modules' ? 'id' : 'name';
+			foreach (array_diff_key($rows, $stored[$table]) as $id => $row) {
+				$database->prepare("DELETE FROM `$table` WHERE `$key`=:id")->execute([':id' => $id]);
+			}
+			foreach ($stored[$table] as $id => $row) {
+				if (($rows[$id] ?? null) === $row) {
+					continue;
+				}
+				$columns = implode(',', array_map(fn (string $column): string => "`$column`", array_keys($row)));
+				$database->prepare("REPLACE INTO `$table` ($columns) VALUES (" . implode(',', array_fill(0, count($row), '?')) . ')')->execute(array_values($row));
+			}
+		}
+	}
+
+	/**
+	 * Adds a page to a page reference field with several pages directly in the
+	 * database, without the hooks of a save.
+	 */
+	public static function addStoredReference(Page $page, string $field, Page $target): void {
+		$database = wire('database');
+		$table = $database->escapeTable(wire('fields')->get($field)->getTable());
+		$id = (int) $page->id;
+		$sort = (int) $database->query("SELECT COALESCE(MAX(sort) + 1, 0) FROM `$table` WHERE pages_id=$id")->fetchColumn();
+		$database->prepare("INSERT INTO `$table` (pages_id, data, sort) VALUES ($id, :target, $sort)")->execute([':target' => $target->id]);
+	}
+
+	/**
+	 * Public pages with tags below the public project of
+	 * createSecretPagesTree(), by template: "article", "default_page", "event",
+	 * "gallery". Each has the tag of its project. Keys "tag_<state>": the tags
+	 * of the projects, "tag_other": a tag with a title of its own. Removed by
+	 * deleteSecretPagesTree().
+	 *
+	 * @param array<string, Page> $p pages of createSecretPagesTree()
+	 * @return array<string, Page>
+	 */
+	public static function createTaggedPages(array $p): array {
+		$pages = wire('pages');
+		$project = $p['public'];
+		$tagged = [];
+		foreach (array_keys(self::SECRET_PROJECT_TITLES) as $state) {
+			// Saving a page below a project gives it the tag of the project.
+			$p[$state . '_article']->save();
+			$tagged['tag_' . $state] = $pages->get('template=tag, name=' . $p[$state]->name . ', include=all');
+			if (!$tagged['tag_' . $state]->id) {
+				throw new \RuntimeException('Tag of ' . $state . ' not found.');
+			}
+		}
+		$tagged['tag_other'] = self::newPage('tag', $pages->get('template=tags_container'), self::SECRET_PREFIX . 'other-tag', 'Test Fixture Secret Other Tag');
+
+		$tagged['article'] = $p['public_article'];
+		$tagged['default_page'] = $p['public_info'];
+		$tagged['event'] = self::newPage('event', self::container('events_container', $project, 'termine', 'Termine'), self::SECRET_PREFIX . 'public-event', 'Test Fixture Secret Event');
+		$period = self::newPage('time_period', $tagged['event'], self::SECRET_PREFIX . 'public-period', 'Test Fixture Secret Period', [
+			'datetime_from' => 1893484800,
+			'accessable_for_guests' => 1,
+		]);
+		$tagged['event']->of(false);
+		$tagged['event']->time_periods->add($period);
+		$pages->save($tagged['event']);
+		$tagged['gallery'] = self::newPage('gallery', self::container('galleries_container', $project, 'galerien', 'Galerien'), self::SECRET_PREFIX . 'public-gallery', 'Test Fixture Secret Gallery');
+
+		return $tagged;
+	}
+
+	/**
+	 * Stores the target of the field "page_reference" of a page directly in
+	 * the database, also one that ProcessWire would not take over on a save.
+	 */
+	public static function storePageReference(Page $page, ?Page $target): void {
+		$database = wire('database');
+		$database->prepare('DELETE FROM field_page_reference WHERE pages_id=:id')->execute([':id' => $page->id]);
+		if ($target) {
+			$database->prepare('INSERT INTO field_page_reference (pages_id, data, sort) VALUES (:id, :target, 0)')->execute([':id' => $page->id, ':target' => $target->id]);
+		}
+	}
+
+	/**
+	 * Creates an account with the roles and returns a client that is logged in
+	 * to the admin with it. An account of an earlier run is replaced. Remove
+	 * it again with deleteUsers().
+	 *
+	 * @param string[] $roles
+	 */
+	public static function createAdminClient(string $name, array $roles): SiteClient {
+		self::deleteUsers($name);
+		$password = bin2hex(random_bytes(16));
+		$user = wire('users')->add($name);
+		$user->of(false);
+		$user->pass = $password;
+		foreach ($roles as $role) {
+			if (!wire('roles')->get($role)->id) {
+				throw new \RuntimeException('Role ' . $role . ' not found.');
+			}
+			$user->addRole($role);
+		}
+		wire('users')->save($user);
+
+		$client = new SiteClient();
+		$client->login($name, $password);
+
+		return $client;
+	}
+
+	/**
+	 * Deletes the accounts whose name starts with the prefix.
+	 */
+	public static function deleteUsers(string $prefix): void {
+		foreach (wire('users')->find('name^=' . $prefix . ', include=all') as $user) {
+			wire('users')->delete($user);
+		}
+	}
+
+	/**
+	 * Removes the pages and the account of createSeoPlaceholderTree(), also
+	 * leftovers of an aborted earlier run.
+	 */
+	public static function deleteSeoPlaceholderTree(): void {
+		self::deleteByPrefix(self::SEO_PLACEHOLDER_PREFIX);
+		foreach (wire('pages')->find('template=area, name=' . self::SEO_PLACEHOLDER_PREFIX . 'area, include=all') as $page) {
+			wire('pages')->delete($page, true);
+		}
+		foreach (wire('users')->find('name=' . self::SEO_PLACEHOLDER_PREFIX . 'author, include=all') as $user) {
+			wire('users')->delete($user);
+		}
+	}
+
 	public const RELEASE_PREFIX = 'test-fixture-release-';
 	public const RELEASE_PROJECT_IMAGE = 'test-fixture-release-project.jpg';
 
@@ -1083,6 +1345,93 @@ final class Fixtures {
 	 */
 	public static function deleteSecretPagesTree(): void {
 		self::deleteByPrefix(self::SECRET_PREFIX);
+	}
+
+	public const SECRET_ROLE_PREFIX = 'test-fixture-access-secret-';
+	public const SECRET_NESTED_TITLE = 'Test Fixture Secret Nested Project';
+
+	/**
+	 * Roles of the projects of createSecretPagesTree(), as project roles are
+	 * set up: per state a role with the project in its field "project", shown
+	 * in the API, that grants "page-view", a permission of its own and a
+	 * permission that all three roles grant. Titles of roles and permissions
+	 * contain the title of the project. Keys: "role_<state>",
+	 * "permission_<state>", "permission_shared". Also:
+	 * - "role_unlisted": role without project, not shown in the API
+	 *   (api_visible off), that grants "permission_unlisted" (shown)
+	 * - "permission_loose": permission that no role grants
+	 * - with $nested: "nested", a published project below the project
+	 *   "not_released" (title SECRET_NESTED_TITLE), with "role_nested" and
+	 *   "permission_nested" like the roles of the states
+	 * Remove them again with deleteSecretProjectRoles(), before the projects.
+	 *
+	 * @param array<string, Page> $tree result of createSecretPagesTree()
+	 * @return array<string, Page>
+	 */
+	public static function createSecretProjectRoles(array $tree, bool $nested = false): array {
+		self::deleteSecretProjectRoles();
+
+		$permissions = wire('permissions');
+		$roles = wire('roles');
+		$newPermission = function (string $name, string $title) use ($permissions): Page {
+			$permission = $permissions->add(self::SECRET_ROLE_PREFIX . 'permission-' . $name);
+			$permission->of(false);
+			$permission->title = $title;
+			$permission->api_visible = 1;
+			$permissions->save($permission);
+
+			return $permission;
+		};
+
+		$r = ['permission_shared' => $newPermission('shared', 'Test Fixture Shared Permission')];
+		$projects = array_intersect_key($tree, self::SECRET_PROJECT_TITLES);
+		if ($nested) {
+			$r['nested'] = self::newPage('project', $tree['not_released'], self::SECRET_PREFIX . 'nested-project', self::SECRET_NESTED_TITLE);
+			$projects['nested'] = $r['nested'];
+		}
+		foreach ($projects as $state => $project) {
+			$name = str_replace('_', '-', $state);
+			$r['permission_' . $state] = $newPermission($name, 'Members of ' . $project->title);
+
+			$role = $roles->add(self::SECRET_ROLE_PREFIX . 'role-' . $name);
+			$role->of(false);
+			$role->title = 'Cast of ' . $project->title;
+			$role->short_description = 'Takes part in ' . $project->title;
+			$role->api_visible = 1;
+			$role->project = $project;
+			$role->addPermission('page-view');
+			$role->addPermission($r['permission_' . $state]);
+			$role->addPermission($r['permission_shared']);
+			$roles->save($role);
+			$r['role_' . $state] = $roles->get('id=' . $role->id);
+		}
+
+		$r['permission_unlisted'] = $newPermission('unlisted', 'Test Fixture Unlisted Permission');
+		$role = $roles->add(self::SECRET_ROLE_PREFIX . 'role-unlisted');
+		$role->of(false);
+		$role->title = 'Test Fixture Unlisted Role';
+		$role->api_visible = 0;
+		$role->addPermission('page-view');
+		$role->addPermission($r['permission_unlisted']);
+		$roles->save($role);
+		$r['role_unlisted'] = $roles->get('id=' . $role->id);
+		$r['permission_loose'] = $newPermission('loose', 'Test Fixture Loose Permission');
+
+		return $r;
+	}
+
+	/**
+	 * Removes the roles and permissions of createSecretProjectRoles(), also
+	 * leftovers of an aborted earlier run. Accounts that hold the roles must
+	 * be removed first.
+	 */
+	public static function deleteSecretProjectRoles(): void {
+		foreach (['roles', 'permissions'] as $type) {
+			$items = wire($type);
+			foreach ($items->find('name^=' . self::SECRET_ROLE_PREFIX . ', include=all') as $item) {
+				$items->delete($item);
+			}
+		}
 	}
 
 	public const UNPUB_REFS_PREFIX = 'test-fixture-unpub-refs-';
@@ -1692,6 +2041,21 @@ final class Fixtures {
 		self::addImage($page, $field, $path);
 		unlink($path);
 		@rmdir($tmp);
+	}
+
+	/**
+	 * Adds a file with this content to a file or image field of a page that has no files yet, or only files of this
+	 * method and addGeneratedImage().
+	 */
+	public static function addGeneratedFile(Page $page, string $field, string $basename, string $content): void {
+		if (count($page->filesManager->getFiles()) === 0) {
+			self::assertFilesDirectoryIsFree($page);
+		}
+
+		$path = sys_get_temp_dir() . '/' . $basename;
+		file_put_contents($path, $content);
+		self::addImage($page, $field, $path);
+		unlink($path);
 	}
 
 	private static function assertFilesDirectoryIsFree(Page $page): void {
