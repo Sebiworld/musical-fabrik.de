@@ -83,4 +83,44 @@ final class SiteClient {
 			'raw' => (string) $raw,
 		];
 	}
+
+	/**
+	 * Values of the form of the page editor, as a browser would send them.
+	 *
+	 * @return array<string, string>
+	 */
+	public static function pageFormFields(string $raw): array {
+		$document = new \DOMDocument();
+		@$document->loadHTML('<?xml encoding="UTF-8">' . $raw);
+		$form = $document->getElementById('ProcessPageEdit');
+		Assert::assertNotNull($form, 'page editor');
+
+		$fields = [];
+		$add = function (string $name, string $value) use (&$fields): void {
+			if (str_ends_with($name, '[]')) {
+				$name = substr($name, 0, -2) . '[' . count(array_filter(array_keys($fields), fn ($key) => str_starts_with((string) $key, substr($name, 0, -1)))) . ']';
+			}
+			$fields[$name] = $value;
+		};
+		foreach ($form->getElementsByTagName('input') as $input) {
+			$type = strtolower($input->getAttribute('type'));
+			if ($input->getAttribute('name') === '' || $input->hasAttribute('disabled') || in_array($type, ['submit', 'button', 'file', 'image'], true)
+				|| (in_array($type, ['checkbox', 'radio'], true) && !$input->hasAttribute('checked'))) {
+				continue;
+			}
+			$add($input->getAttribute('name'), $input->getAttribute('value'));
+		}
+		foreach ($form->getElementsByTagName('textarea') as $textarea) {
+			$add($textarea->getAttribute('name'), $textarea->textContent);
+		}
+		foreach ($form->getElementsByTagName('select') as $select) {
+			foreach ($select->getElementsByTagName('option') as $option) {
+				if ($option->hasAttribute('selected') && $select->getAttribute('name') !== '') {
+					$add($select->getAttribute('name'), $option->getAttribute('value'));
+				}
+			}
+		}
+
+		return $fields;
+	}
 }

@@ -479,21 +479,30 @@ $wire->addHookAfter('Pages::saved', function (HookEvent $event) use ($secretPage
 });
 // A page that moves (also to and from the trash) takes the directories of its
 // whole branch along. ProcessWire itself leaves out the repeater items.
-// Projects are covered by the hook above.
+// Projects are covered by the hook above. A move to or from the trash also
+// changes which pages in the trash are secret.
 $wire->addHookAfter('Pages::moved', function (HookEvent $event) use ($secretPages) {
+	$secretPages->clearCache();
 	$page = $event->arguments(0);
 	if ($page instanceof Page && $page->template && $page->template->name !== SecretPages::PROJECT_TEMPLATE) {
 		$secretPages->syncFileDirectories($page);
 	}
 });
-foreach (['Pages::savedField', 'Pages::deleted'] as $method) {
-	$wire->addHookAfter($method, function (HookEvent $event) use ($secretPages, $decidesOnTags) {
-		$page = $event->arguments(0);
-		if ($page instanceof Page && $page->template && $decidesOnTags($page)) {
-			$secretPages->clearCache();
-		}
-	});
-}
+$wire->addHookAfter('Pages::savedField', function (HookEvent $event) use ($secretPages, $decidesOnTags) {
+	$page = $event->arguments(0);
+	if ($page instanceof Page && $page->template && $decidesOnTags($page)) {
+		$secretPages->clearCache();
+	}
+});
+// The name of a page in the trash tells where it came from, which decides
+// whether it is secret.
+$wire->addHookBefore('Pages::saveReady', function (HookEvent $event) use ($secretPages) {
+	$secretPages->keepTrashOrigin($event->arguments(0));
+});
+// Any deleted page can be the place that a page in the trash came from.
+$wire->addHookAfter('Pages::deleted', function () use ($secretPages) {
+	$secretPages->clearCache();
+});
 
 // ProcessWire loads page reference fields without unpublished pages (unless
 // the field allows them), so they never reach the editor, and the next save of

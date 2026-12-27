@@ -9,6 +9,10 @@ namespace ProcessWire;
  * unpublished parents (e.g. a parent role or a container) do not make their
  * children secret, as in ProcessWire.
  *
+ * A page in the trash stays secret as long as the place it was trashed from is
+ * secret. ProcessWire keeps this place in the name of the page; when it is not
+ * known (any more), the page is treated as secret.
+ *
  * Tag pages carry the title of a project: saving a page with tags below a
  * project gives it a tag named like the project (SebiMusicalFabrikFunctions).
  * A tag is secret while it is named like a secret project (and like no other
@@ -51,6 +55,9 @@ class SecretPages extends Wire {
 	/** @var int[]|null ids of the secret tags, null when not known yet */
 	protected $secretTagIds = null;
 
+	/** @var int[]|null ids of the secret pages directly below the trash, null when not known yet */
+	protected $secretTrashIds = null;
+
 	/** @var int number of user searches running now (startUserSearch()) */
 	protected $userSearches = 0;
 
@@ -89,6 +96,7 @@ class SecretPages extends Wire {
 	 * Whether the page is secret: it is a secret project or lies below one.
 	 * Pages of the admin tree are not secret, except repeater items when
 	 * $followRepeaters is true: they belong to the page that holds them.
+	 * For pages in the trash see getSecretTrashIds().
 	 * @param Page $page
 	 * @param bool $followRepeaters check repeater items by the page that holds them
 	 * @return bool
@@ -99,6 +107,7 @@ class SecretPages extends Wire {
 		}
 
 		$adminRootId = (int) $this->wire()->config->adminRootPageID;
+		$trashId = (int) $this->wire()->config->trashPageID;
 		$item = $page;
 		while ($item instanceof Page && $item->id) {
 			if ($followRepeaters && $item instanceof RepeaterPage) {
@@ -111,10 +120,134 @@ class SecretPages extends Wire {
 			if ($this->isSecretProject($item)) {
 				return true;
 			}
+			if ((int) $item->parent_id === $trashId) {
+				return in_array((int) $item->id, $this->getSecretTrashIds(), true);
+			}
 			$item = $item->parent();
 		}
 
 		return false;
+	}
+
+	/**
+	 * Ids of the secret pages directly below the trash, without tags (see
+	 * getSecretTagIds()): the place they were trashed from is secret, also when
+	 * it is in the trash itself, or it is unknown. A project of unknown origin
+	 * is not secret, as it decides itself. Kept like getSecretProjectIds(), and
+	 * until a page is moved or deleted.
+	 * @return int[]
+	 */
+	public function getSecretTrashIds(): array {
+		$projectIds = $this->getSecretProjectIds(); // forgets the ids when a release time was reached
+		if ($this->secretTrashIds !== null) {
+			return $this->secretTrashIds;
+		}
+
+		$database = $this->wire()->database;
+		$trashId = (int) $this->wire()->config->trashPageID;
+		$projectTemplateId = (int) ($this->wire()->templates->get(self::PROJECT_TEMPLATE)->id ?? 0);
+		$tagTemplateId = (int) ($this->wire()->templates->get(self::TAG_TEMPLATE)->id ?? 0);
+		$sql = 'SELECT id, parent_id, name, templates_id FROM pages WHERE ';
+		$rows = $database->query($sql . "parent_id=$trashId AND templates_id!=$tagTemplateId")->fetchAll(\PDO::FETCH_UNIQUE);
+
+		// All pages go up one step at a time, so the number of queries does not
+		// depend on the number of pages.
+		$ids = [];
+		$position = array_combine(array_keys($rows), array_keys($rows));
+		$steps = [];
+		while ($position) {
+			$missing = array_diff($position, array_keys($rows));
+			if ($missing) {
+				$rows += $database->query($sql . 'id IN (' . implode(',', $missing) . ')')->fetchAll(\PDO::FETCH_UNIQUE);
+			}
+			foreach ($position as $id => $current) {
+				$row = $rows[$current] ?? null;
+				$isTrashed = $row && (int) $row['parent_id'] === $trashId;
+				$next = $isTrashed ? $this->getTrashOriginId($current, $row['name']) : (int) ($row['parent_id'] ?? 0);
+				$isKnown = $row && (!$isTrashed || $next) && !isset($steps[$id][$current]);
+				if (in_array($current, $projectIds, true) || (!$isKnown && (int) ($row['templates_id'] ?? 0) !== $projectTemplateId)) {
+					$ids[] = $id;
+				} elseif ($isKnown && $next) {
+					$steps[$id][$current] = true;
+					$position[$id] = $next;
+					continue;
+				}
+				unset($position[$id]);
+			}
+		}
+
+		return $this->secretTrashIds = $ids;
+	}
+
+	/**
+	 * Keeps the place a page was trashed from in its name while the page is
+	 * directly below the trash. PagesTrash::trash() does not write it when the
+	 * name starts with the id of the page already, a move from below another
+	 * page in the trash does not write it either, and a new name in the trash
+	 * replaces it. The rest of the name stays, so a restore brings it back.
+	 * Call before the page is saved. Names per language are not covered, the
+	 * site has none.
+	 * @param Page $page
+	 */
+	public function keepTrashOrigin(Page $page): void {
+		$trashId = (int) $this->wire()->config->trashPageID;
+		if ($page->isNew() || (int) $page->parent_id !== $trashId) {
+			return;
+		}
+
+		// The stored values: parentPrevious and namePrevious stay at the first
+		// change of a page object, also after it was saved.
+		$id = (int) $page->id;
+		$stored = $this->wire()->database->query("SELECT parent_id, name, sort FROM pages WHERE id=$id")->fetch(\PDO::FETCH_ASSOC);
+		if (!$stored) {
+			return;
+		}
+
+		$name = (string) $page->name;
+		$parentId = (int) $stored['parent_id'];
+		if ($parentId !== $trashId) {
+			if (!preg_match("/^{$id}\\.{$parentId}\\.(?:-?\\d+)?_/", $name)) {
+				$page->name = "$id.$parentId." . (int) $stored['sort'] . "_$name";
+			}
+
+			return;
+		}
+
+		$oldName = (string) $stored['name'];
+		if ($name === $oldName || !$this->getTrashOriginId($id, $oldName)) {
+			return;
+		}
+		if ($name === "{$id}_$oldName") {
+			$page->name = $oldName; // trashed again, see getTrashOriginId()
+
+			return;
+		}
+
+		// A missing sort value becomes 0, or ProcessWire could not read the name.
+		$oldPrefix = preg_replace("/^((?:{$id}_)*{$id}\\.\\d+\\.(?:-?\\d+)?).*$/", '$1', $oldName);
+		$prefix = str_ends_with($oldPrefix, '.') ? $oldPrefix . '0' : $oldPrefix;
+		foreach (["{$oldPrefix}_", "{$prefix}_"] as $start) {
+			if (strpos($name, $start) === 0) {
+				$name = substr($name, strlen($start));
+				break;
+			}
+		}
+		$page->name = "{$prefix}_$name";
+	}
+
+	/**
+	 * Id of the page that a page directly below the trash was trashed from.
+	 * @param int $id
+	 * @param string $name name of the page in the trash
+	 * @return int 0 when the name does not tell it
+	 */
+	protected function getTrashOriginId(int $id, string $name): int {
+		// "id.parentId.sort_name". ProcessWire leaves the sort value out for a
+		// first child ("id.parentId._name"), and puts the id in front once more
+		// when such a page is trashed again after a restore that failed.
+		// PagesTrash::parseTrashPageName() reads neither, nor a sort value of -1,
+		// nor a name that ends after the sort value.
+		return preg_match("/^(?:{$id}_)*{$id}\\.(\\d+)\\.(?:-?\\d+)?(?:_|$)/", $name, $match) ? (int) $match[1] : 0;
 	}
 
 	/**
@@ -155,6 +288,7 @@ class SecretPages extends Wire {
 		$this->secretProjectIds = $ids;
 		$this->secretProjectIdsValidUntil = $validUntil;
 		$this->secretTagIds = null;
+		$this->secretTrashIds = null;
 
 		return $ids;
 	}
@@ -174,16 +308,12 @@ class SecretPages extends Wire {
 
 		$field = $this->wire()->fields->get(self::TAGS_FIELD);
 		$tagTemplate = $this->wire()->templates->get(self::TAG_TEMPLATE);
-		if (!$projectIds || !$field || !$tagTemplate) {
+		$secretIds = array_merge($projectIds, $this->getSecretTrashIds());
+		if (!$secretIds || !$field || !$tagTemplate) {
 			return $this->secretTagIds = [];
 		}
 
-		// The projects and all pages below them, in one query: pages_parents
-		// only lists pages that have children, so their children are added.
-		$in = implode(',', $projectIds);
-		$sql = "SELECT id FROM pages WHERE id IN ($in) OR parent_id IN ($in) UNION SELECT pages.id FROM pages"
-			. " JOIN pages_parents ON pages_parents.pages_id=pages.parent_id WHERE pages_parents.parents_id IN ($in)";
-		$secretPageIds = implode(',', array_map('intval', $this->wire()->database->query($sql)->fetchAll(\PDO::FETCH_COLUMN)));
+		$secretPageIds = implode(',', $this->getBranchIds($secretIds));
 
 		$table = $this->wire()->database->escapeTable($field->getTable());
 		$sql = "SELECT DISTINCT tags.data FROM `$table` tags JOIN pages ON pages.id=tags.data"
@@ -278,12 +408,14 @@ class SecretPages extends Wire {
 	}
 
 	/**
-	 * Forgets the ids of the secret projects (after a project changed).
+	 * Forgets the ids of the secret projects, tags and pages in the trash
+	 * (after a page changed that decides on them).
 	 */
 	public function clearCache(): void {
 		$this->secretProjectIds = null;
 		$this->secretProjectIdsValidUntil = 0;
 		$this->secretTagIds = null;
+		$this->secretTrashIds = null;
 	}
 
 	/**
@@ -326,9 +458,10 @@ class SecretPages extends Wire {
 
 	/**
 	 * Adds to the access condition of PageFinder (getQueryAllowedTemplatesWhere)
-	 * that secret projects and all pages below them are not found, for users
-	 * who may not see them, in admin requests only. Finds without access check
-	 * do not get here; for searches of users see restrictUserSearch().
+	 * that secret projects, secret pages in the trash and all pages below them
+	 * are not found, for users who may not see them, in admin requests only.
+	 * Finds without access check do not get here; for searches of users see
+	 * restrictUserSearch().
 	 *
 	 * PageFinder keeps the returned condition per user and passes it in again
 	 * on the next find, so an earlier addition is removed first. Only the
@@ -348,7 +481,7 @@ class SecretPages extends Wire {
 			return $where;
 		}
 
-		$ids = $this->getSecretProjectIds();
+		$ids = array_merge($this->getSecretProjectIds(), $this->getSecretTrashIds());
 		if (!$ids) {
 			return $where;
 		}
@@ -576,21 +709,18 @@ class SecretPages extends Wire {
 	}
 
 	/**
-	 * Ids of all secret pages for the running user search: the projects, the
-	 * pages below them with their repeater items, and the tags. Empty when the
-	 * user may see them.
+	 * Ids of all secret pages for the running user search: the projects and the
+	 * secret pages in the trash, the pages below them with their repeater items,
+	 * and the tags. Empty when the user may see them.
 	 * @return int[]
 	 */
 	protected function getUserSearchHiddenIds(): array {
 		if ($this->maySee()) {
 			return [];
 		}
-		$ids = $this->getSecretTagIds();
-		foreach ($this->getSecretProjectIds() as $projectId) {
-			$ids = array_merge($ids, $this->getPageIdsOfProject($projectId));
-		}
+		$ids = $this->getPageIdsBelow(array_merge($this->getSecretProjectIds(), $this->getSecretTrashIds()));
 
-		return array_values(array_unique($ids));
+		return array_values(array_unique(array_merge($this->getSecretTagIds(), $ids)));
 	}
 
 	/**
@@ -610,13 +740,33 @@ class SecretPages extends Wire {
 	}
 
 	/**
-	 * Ids of a project, of all pages below it and of their repeater items.
-	 * @param int $projectId
+	 * The given ids with the ids of all pages below them, in one query:
+	 * pages_parents only lists pages that have children, so their children are
+	 * added.
+	 * @param int[] $parentIds not empty
 	 * @return int[]
 	 */
-	protected function getPageIdsOfProject(int $projectId): array {
+	protected function getBranchIds(array $parentIds): array {
+		$in = implode(',', array_map('intval', $parentIds));
+		$sql = "SELECT id FROM pages WHERE id IN ($in) OR parent_id IN ($in) UNION SELECT pages.id FROM pages"
+			. " JOIN pages_parents ON pages_parents.pages_id=pages.parent_id WHERE pages_parents.parents_id IN ($in)";
+
+		return array_map('intval', $this->wire()->database->query($sql)->fetchAll(\PDO::FETCH_COLUMN));
+	}
+
+	/**
+	 * The given ids with the ids of all pages below them and of their repeater
+	 * items.
+	 * @param int[] $parentIds
+	 * @return int[]
+	 */
+	protected function getPageIdsBelow(array $parentIds): array {
+		if (!$parentIds) {
+			return [];
+		}
+
 		$pages = $this->wire()->pages;
-		$ids = array_merge([$projectId], array_map('intval', $pages->findIDs('has_parent=' . $projectId . ', include=all')));
+		$ids = $this->getBranchIds($parentIds);
 
 		// Repeater items live below admin pages named "for-page-<id>" of the
 		// page that holds them, items of nested repeaters likewise.
@@ -687,7 +837,7 @@ class SecretPages extends Wire {
 			return [];
 		}
 
-		$ids = $this->getPageIdsOfProject((int) $project->id);
+		$ids = $this->getPageIdsBelow([(int) $project->id]);
 		$base = $config->paths->files;
 		$prefix = strlen((string) $config->pagefileSecurePathPrefix) ? $config->pagefileSecurePathPrefix : PagefilesManager::defaultSecurePathPrefix;
 		$renamed = [];
