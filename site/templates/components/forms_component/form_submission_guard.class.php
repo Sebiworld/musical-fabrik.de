@@ -161,6 +161,13 @@ class FormSubmissionGuard {
 	}
 
 	/**
+	 * Removes the counter of this client for this form.
+	 */
+	public function clear(): void {
+		wire('cache')->delete($this->cacheName());
+	}
+
+	/**
 	 * Removes the counters of all clients for a form.
 	 */
 	public static function clearForm(int $formId): void {

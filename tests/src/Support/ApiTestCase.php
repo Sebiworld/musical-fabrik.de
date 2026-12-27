@@ -168,9 +168,10 @@ abstract class ApiTestCase extends TestCase {
 	 * body per request, in the given order.
 	 *
 	 * @param array<int, array{0: string, 1: string, 2?: array, 3?: ?string}> $requests
+	 * @param null|callable(): bool $meanwhile Called again and again while the requests run, until it returns true
 	 * @return array<int, array{status: int, raw: string}>
 	 */
-	protected function apiRequestsInParallel(array $requests): array {
+	protected function apiRequestsInParallel(array $requests, ?callable $meanwhile = null): array {
 		$multi = curl_multi_init();
 		$handles = [];
 		foreach ($requests as $index => $request) {
@@ -197,8 +198,11 @@ abstract class ApiTestCase extends TestCase {
 
 		do {
 			$result = curl_multi_exec($multi, $running);
+			if ($running && $meanwhile !== null && $meanwhile()) {
+				$meanwhile = null;
+			}
 			if ($running) {
-				curl_multi_select($multi, 1.0);
+				curl_multi_select($multi, $meanwhile === null ? 1.0 : 0.02);
 			}
 		} while ($running && $result === CURLM_OK);
 

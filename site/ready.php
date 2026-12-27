@@ -271,3 +271,14 @@ $wire->addHookAfter('AppApiFile::isFileAccessible', function (HookEvent $event) 
 		}
 	});
 });
+
+// Every image size that is requested for the first time is stored as a file.
+// Only the sizes of ImageSizeService are possible: other widths get the next
+// larger one, everything else is refused. Pages whose files are not
+// accessible keep their answer (404).
+$wire->addHookAfter('AppApiFile::isFileAccessible', function (HookEvent $event) {
+	$page = $event->arguments(0);
+	if ($event->return && $page instanceof Page) {
+		$event->wire('modules')->get('Twack')->getService('ImageSizeService')->limitRequestedSize($page);
+	}
+});

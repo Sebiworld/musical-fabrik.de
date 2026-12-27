@@ -1,6 +1,8 @@
 <?php
 namespace ProcessWire;
 
+require_once __DIR__ . '/AccountApi.class.php';
+
 class ConfigApi {
 	public static function getConfiguration($data) {
 		$output = [
@@ -40,8 +42,8 @@ class ConfigApi {
 			$output['activate_login'] = (bool)$mfAuthModule->activate_login;
 		}
 
-		// Registration has been removed; the app hides its form while this is false.
-		$output['activate_registration'] = false;
+		// The app hides its registration form while this is false.
+		$output['activate_registration'] = AccountApi::isRegistrationActive();
 
 		if (!empty(wire('config')->apiConfig) && is_array(wire('config')->apiConfig)) {
 			foreach (wire('config')->apiConfig as $key => $value) {

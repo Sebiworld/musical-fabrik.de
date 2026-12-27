@@ -35,6 +35,10 @@ if ($actualDatabase !== $expectedDatabase) {
 	exit(1);
 }
 
+// A run that was aborted may have left tables of MfAuth set aside.
+require_once __DIR__ . '/src/Support/MfAuthTables.php';
+\Tests\Support\MfAuthTables::putBack();
+
 // Page saves of the tests mark the sitemap file as outdated (SitemapService).
 // The real file is shared with the development server, so the test process
 // uses a path of its own; tests that need the real file set it themselves.
